@@ -1,0 +1,54 @@
+name: Publish
+
+# Publishes the image of versions.env when its tag is missing: on every push to main, and every day
+# for a tag that a failed run left out. build-image.yml builds it and is the identity that signs.
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+# Publish runs are never canceled, and the next one waits, so each tag is pushed once
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: publish
+    # Forks and copies of the repository publish nothing, and the signing identity is main alone
+    if: github.repository == 'staticwire/unbound-docker' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build-image.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/
+    permissions:
+      contents: read
+      packages: write # build-image.yml pushes the image, its attestations and its signature
+      id-token: write # build-image.yml signs with Sigstore certificates
+      attestations: write # build-image.yml stores the attestations on GitHub
+      artifact-metadata: write # build-image.yml records where the image is stored
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # Failed publish runs, scheduled or not, open an issue so they do not go unnoticed
+  report:
+    name: report
+    needs: publish
+    if: failure() && github.repository == 'staticwire/unbound-docker'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # opens or comments on the issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report the failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/report-issue.sh "Publish failed" "$RUN_URL"
