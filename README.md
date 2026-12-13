@@ -1,0 +1,102 @@
+# unbound-docker
+
+[Unbound](https://nlnetlabs.nl/projects/unbound/about/) container images built from the signed NLnet Labs release on Alpine, for amd64 and arm64.
+
+Registries: `ghcr.io/staticwire/unbound-docker`, `docker.io/staticwire/unbound`.
+
+Not affiliated with NLnet Labs.
+
+## Default configuration
+
+The shipped [`unbound.conf`](unbound.conf) makes the image a DNS-over-TLS forwarder:
+
+- Queries go to Cloudflare (`1.1.1.1`, `1.0.0.1`) and Google (`8.8.8.8`, `8.8.4.4`) over TLS on port 853, with the certificate name checked.
+- Unbound validates DNSSEC itself, with the root keys of the Alpine package `dnssec-root`.
+- It listens on port 53 over IPv4 and answers localhost and the private ranges `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`.
+- Expired cache entries answer while the upstreams are unreachable (RFC 8767).
+
+## Usage
+
+```sh
+docker network create --subnet 172.30.53.0/24 dns
+docker run -d --name unbound --restart unless-stopped \
+  --read-only --cap-drop ALL \
+  --network dns --ip 172.30.53.53 \
+  staticwire/unbound
+```
+
+Other containers on the network use it with `--dns 172.30.53.53`. The image runs as uid 10001, writes nothing to disk and needs no capability: Docker lets any user bind ports below 1024 inside a container's own network namespace.
+
+## Own configuration
+
+Mount a configuration and pass its path; the entrypoint is `unbound -d -p`:
+
+```sh
+docker run -d --read-only --cap-drop ALL \
+  -v "$PWD/unbound.conf:/etc/unbound/custom.conf:ro" \
+  staticwire/unbound -c /etc/unbound/custom.conf
+```
+
+Own configurations keep `username: ""`, `chroot: ""`, `logfile: ""` and `use-syslog: no` from the shipped one: uid 10001 cannot switch users or chroot, and the image has no syslog daemon.
+
+The build has the features of the Alpine `unbound` package, all off until a configuration turns them on:
+
+| Feature | Setting |
+| --- | --- |
+| Recursive resolver | no `forward-zone` |
+| DNS-over-TLS for clients | `tls-port`, `tls-service-key`, `tls-service-pem` |
+| DNS-over-HTTPS for clients | `https-port`, `tls-service-key`, `tls-service-pem` |
+| dnstap | `dnstap:` section |
+| EDNS Client Subnet | `subnetcache` in `module-config` |
+| Redis cache | `cachedb` in `module-config`, `cachedb:` section |
+| `unbound-control` | `remote-control:` section |
+
+Unbound speaks DNS-over-TLS to upstreams, not DNS-over-HTTPS. The build has no DNS-over-QUIC, DNSCrypt, Python module or `unbound-anchor`.
+
+`unbound-control` on a unix socket needs a writable directory, and the socket file permissions decide who can use it:
+
+```yaml
+remote-control:
+    control-enable: yes
+    control-interface: /run/unbound/control.sock
+```
+
+```sh
+docker run ... --tmpfs /run/unbound:uid=10001,gid=10001,mode=0700 ...
+docker exec <container> unbound-control -c /etc/unbound/custom.conf status
+```
+
+## Limits
+
+- The health check asks `127.0.0.1:53` for `localhost`. Configurations that do not listen there leave the container unhealthy; run them with `--no-healthcheck` or set `--health-cmd`.
+- With `--network host` the host's `net.ipv4.ip_unprivileged_port_start` applies, 1024 by default, so uid 10001 cannot bind port 53. Use a port above 1024 or `--user 0`.
+- `trust-anchor-file` is only read. Root key changes reach the image through new `dnssec-root` packages and a new revision tag. `auto-trust-anchor-file` needs a writable volume.
+
+## Tags
+
+- `<version>` is the image of an Unbound release, published once and never rebuilt.
+- Rebuilds with newer Alpine packages or build files for the same Unbound get `<version>-r2`, `-r3`, ...
+- `latest` follows the newest image.
+
+Pin a digest to keep an image fixed. Alpine fixes reach `latest` and the newest `-rN`, never an older tag. Every day the update workflow proposes new Unbound releases and Alpine packages in pull requests that CI tests on both architectures before they merge.
+
+## Verify
+
+With cosign 3 or newer:
+
+```sh
+cosign verify staticwire/unbound@<digest> \
+  --certificate-identity https://github.com/staticwire/unbound-docker/.github/workflows/build-image.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Provenance (SLSA Build Level 3) and SBOM:
+
+```sh
+gh attestation verify oci://ghcr.io/staticwire/unbound-docker@<digest> --repo staticwire/unbound-docker \
+  --signer-workflow staticwire/unbound-docker/.github/workflows/build-image.yml
+```
+
+## License
+
+This repository is MIT. The images contain Unbound (BSD-3-Clause, `/usr/share/doc/unbound/LICENSE`) and Alpine packages under their own licenses.
