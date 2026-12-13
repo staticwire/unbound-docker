@@ -271,7 +271,7 @@ jobs:
             --label org.opencontainers.image.revision="$GITHUB_SHA" \
             --label org.opencontainers.image.created="$created" \
             --annotation "index:org.opencontainers.image.title=unbound-docker" \
-            --annotation "index:org.opencontainers.image.description=Unbound DNS-over-TLS forwarder built from the signed NLnet Labs release" \
+            --annotation "index:org.opencontainers.image.description=Unbound DNS resolver built from the signed NLnet Labs release" \
             --annotation "index:org.opencontainers.image.source=$SOURCE_URL" \
             --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
             --annotation "index:org.opencontainers.image.version=$VERSION" \

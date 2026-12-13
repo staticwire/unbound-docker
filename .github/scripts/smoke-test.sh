@@ -43,15 +43,23 @@ run() {
   docker run --rm --read-only --cap-drop ALL --network none "$@"
 }
 
-# Version, linked libraries and modules: none of the modules left out may come back
+# Version, modules and linked libraries: DoH needs libnghttp2, dnstap libprotobuf-c, and the
+# Redis backend of cachedb libhiredis
 info=$(run --entrypoint unbound "$image" -V)
 grep -qx "Version $version" <<<"$info" || fail "expected Unbound $version: $(head -1 <<<"$info")"
-grep -qx 'Linked modules: dns64 respip validator iterator' <<<"$info" ||
+grep -qx 'Linked modules: dns64 cachedb subnetcache respip validator iterator' <<<"$info" ||
   fail "unexpected modules: $(grep 'Linked modules' <<<"$info")"
 if grep -q 'DNSCrypt' <<<"$info"; then fail "DNSCrypt is built in"; fi
 libs=$(run --entrypoint ldd "$image" /usr/sbin/unbound | awk '{ print $1 }' | sort)
-extra=$(grep -vxE '/lib/ld-musl-[a-z0-9_]+\.so\.1|libc\.musl-[a-z0-9_]+\.so\.1|libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7' <<<"$libs" || true)
+wanted='libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7|libnghttp2\.so\.[0-9]+|libprotobuf-c\.so\.[0-9]+|libhiredis\.so\.[0-9.]+'
+extra=$(grep -vxE "/lib/ld-musl-[a-z0-9_]+\.so\.1|libc\.musl-[a-z0-9_]+\.so\.1|$wanted" <<<"$libs" || true)
 [[ -z "$extra" ]] || fail "unbound links libraries it should not: $extra"
+for lib in libnghttp2 libprotobuf-c libhiredis; do
+  grep -q "^$lib\.so\." <<<"$libs" || fail "unbound does not link $lib"
+done
+for tool in unbound-checkconf unbound-control; do
+  run --entrypoint "$tool" "$image" -h >/dev/null 2>&1 || [[ $? == 1 ]] || fail "$tool does not run"
+done
 run --entrypoint unbound-checkconf "$image" >/dev/null || fail "unbound-checkconf rejects the configuration"
 
 # The trust anchor must hold the root KSK of 2024 (key tag 38696)
@@ -91,4 +99,50 @@ got=$(query dnssec-failed.org A)
 got=$(query version.bind TXT CH)
 [[ "$got" == "REFUSED ad=0" ]] || fail "version.bind CH TXT: expected 'REFUSED ad=0', got '$got'"
 
-echo "$image: Unbound $version, healthy, validates DNSSEC over TLS forwarders: OK"
+# Own configuration mounted over the default: DoH on 443 with a throwaway certificate, the subnet
+# module, and unbound-control on a unix socket in a tmpfs; local data needs no network.
+custom=$(mktemp -d)
+cleanup_custom() {
+  cleanup
+  rm -rf "$custom"
+}
+trap cleanup_custom EXIT
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj /CN=smoke \
+  -keyout "$custom/key.pem" -out "$custom/cert.pem" 2>/dev/null
+# uid 10001 in the container reads the files of the runner user
+chmod 0755 "$custom"
+chmod 0644 "$custom/key.pem"
+cat >"$custom/unbound.conf" <<'EOF'
+server:
+    interface: 0.0.0.0@443
+    https-port: 443
+    tls-service-key: /etc/unbound/custom/key.pem
+    tls-service-pem: /etc/unbound/custom/cert.pem
+    access-control: 0.0.0.0/0 allow
+    username: ""
+    chroot: ""
+    use-syslog: no
+    logfile: ""
+    module-config: "subnetcache validator iterator"
+    local-zone: smoke.test. static
+    local-data: "smoke.test. A 192.0.2.53"
+remote-control:
+    control-enable: yes
+    control-interface: /run/unbound/control.sock
+EOF
+docker rm -f "$id" >/dev/null
+docker run -d --name "$id" --network "$id" --read-only --cap-drop ALL --no-healthcheck \
+  --tmpfs /run/unbound:uid=10001,gid=10001,mode=0700 -v "$custom:/etc/unbound/custom:ro" \
+  "$image" -c /etc/unbound/custom/unbound.conf >/dev/null
+ip=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$id\").IPAddress}}" "$id")
+for _ in $(seq 30); do
+  docker exec "$id" unbound-control -c /etc/unbound/custom/unbound.conf status >/dev/null 2>&1 && break
+  sleep 1
+done
+status=$(docker exec "$id" unbound-control -c /etc/unbound/custom/unbound.conf status 2>&1 || true)
+grep -q 'is running' <<<"$status" ||
+  fail "unbound-control does not reach the server over the unix socket"
+got=$(python3 -I "$here/dns-query.py" "https://$ip/dns-query" smoke.test A)
+[[ "$got" == "NOERROR ad=0" ]] || fail "smoke.test A over DoH: expected 'NOERROR ad=0', got '$got'"
+
+echo "$image: Unbound $version, healthy, validates DNSSEC over TLS forwarders, serves DoH: OK"

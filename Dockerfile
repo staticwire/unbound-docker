@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # check=skip=InvalidDefaultArgInFrom
 
-# Unbound as a DNS-over-TLS forwarder, built from the signed NLnet Labs release on Alpine.
+# Unbound built from the signed NLnet Labs release on Alpine; unbound.conf makes it a DNS-over-TLS
+# forwarder, and a mounted configuration can use every feature of the build.
 #
 # Every input is pinned in versions.env, which the workflows pass as build arguments:
 #   docker buildx build $(sed -n 's/^\([A-Z0-9_]*\)=\(.*\)$/--build-arg \1=\2/p' versions.env) .
@@ -52,11 +53,12 @@ RUN set -eu; \
     tar -xzf "${tarball}" -C /src --strip-components=1 --no-same-owner
 
 # The flags of Debian's hardening=+all: fortify, stack protector, stack clash protection, PIE,
-# RELRO and BIND_NOW, CET on amd64 and branch protection on arm64. Every optional module is turned
-# off by name, so a changed default upstream cannot bring one back.
+# RELRO and BIND_NOW, CET on amd64 and branch protection on arm64. The features match the unbound
+# package of Alpine, and every option is named, so a changed default upstream changes nothing.
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
 ARG TARGETARCH
-RUN apk add --no-cache build-base linux-headers openssl-dev libevent-dev expat-dev
+RUN apk add --no-cache build-base linux-headers openssl-dev libevent-dev expat-dev \
+    nghttp2-dev hiredis-dev protobuf-c-dev protobuf-c-compiler
 COPY --from=verify /src/ /src/
 WORKDIR /src
 RUN set -eu; \
@@ -77,18 +79,18 @@ RUN set -eu; \
         --without-pythonmodule \
         --without-pyunbound \
         --without-dynlibmodule \
-        --without-libnghttp2 \
+        --with-libnghttp2 \
         --without-libngtcp2 \
-        --without-libhiredis \
-        --disable-subnet \
-        --disable-dnstap \
+        --with-libhiredis \
+        --enable-subnet \
+        --enable-dnstap \
         --disable-dnscrypt \
-        --disable-cachedb \
+        --enable-cachedb \
         --disable-ipsecmod \
         --disable-ipset \
         --disable-systemd; \
-    make -j"$(nproc)" unbound unbound-checkconf; \
-    for bin in unbound unbound-checkconf; do \
+    make -j"$(nproc)" unbound unbound-checkconf unbound-control; \
+    for bin in unbound unbound-checkconf unbound-control; do \
         install -D -m 0755 "${bin}" "/out/usr/sbin/${bin}"; \
     done; \
     strip /out/usr/sbin/*; \
@@ -99,7 +101,8 @@ RUN set -eu; \
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS base
 RUN set -eu; \
     apk upgrade --no-cache; \
-    apk add --no-cache libssl3 libevent ca-certificates-bundle dnssec-root
+    apk add --no-cache libssl3 libevent nghttp2-libs hiredis protobuf-c ca-certificates-bundle \
+        dnssec-root
 
 FROM base AS package-list
 RUN apk info -v | sort > /alpine-packages.txt
@@ -112,7 +115,7 @@ COPY --from=package-list /alpine-packages.txt /
 FROM base AS runtime
 ARG UNBOUND_VERSION
 LABEL org.opencontainers.image.title="unbound-docker" \
-      org.opencontainers.image.description="Unbound DNS-over-TLS forwarder built from the signed NLnet Labs release" \
+      org.opencontainers.image.description="Unbound DNS resolver built from the signed NLnet Labs release" \
       org.opencontainers.image.source="https://github.com/staticwire/unbound-docker" \
       org.opencontainers.image.url="https://github.com/staticwire/unbound-docker" \
       org.opencontainers.image.documentation="https://github.com/staticwire/unbound-docker#readme" \
