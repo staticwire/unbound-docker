@@ -1,0 +1,570 @@
+name: Build image
+
+# The reusable workflow that builds, pushes, attests and signs the image. Verifiers pin this file
+# with --signer-workflow and --certificate-identity; its isolation from the caller gives SLSA L3.
+#
+# Tags are published once and never moved, except latest:
+#   <unbound version>         the image of an Unbound version
+#   <unbound version>-r<N>    the same Unbound with newer Alpine packages or build files, from N = 2
+on:
+  workflow_call:
+    secrets:
+      # Secret of the environment release; its jobs get it only when the caller passes it
+      DOCKERHUB_TOKEN:
+        required: false
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/staticwire/unbound-docker
+  # The index annotation that records the inputs of an image, to tell whether a new -rN is due
+  INPUTS_KEY: io.github.staticwire.unbound-docker.inputs
+
+jobs:
+  # Reads versions.env and decides which tag is missing. GHCR is the record of what was published;
+  # Docker Hub receives the same digests.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Reads the Docker Hub variables and logs in there to compare the tags of both registries
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+      packages: read # reads the tags of the package
+    env:
+      DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_REPOSITORY && format('docker.io/{0}', vars.DOCKERHUB_REPOSITORY) || '' }}
+    outputs:
+      build-args: ${{ steps.versions.outputs.build-args }}
+      version: ${{ steps.versions.outputs.version }}
+      inputs: ${{ steps.versions.outputs.inputs }}
+      tag: ${{ steps.plan.outputs.tag }}
+      mirror: ${{ steps.plan.outputs.mirror }}
+      dockerhub-image: ${{ steps.plan.outputs.dockerhub-image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read versions.env
+        id: versions
+        run: .github/scripts/read-versions.sh versions.env >>"$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Failed Docker Hub logins, such as an expired token, must not stop the GHCR image: the run
+      # publishes to GHCR alone, the docker-hub job fails it, and the next run copies the tags
+      - name: Log in to Docker Hub
+        id: dockerhub
+        if: env.DOCKERHUB_IMAGE != ''
+        continue-on-error: true
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Find the missing tag
+        id: plan
+        env:
+          VERSION: ${{ steps.versions.outputs.version }}
+          INPUTS: ${{ steps.versions.outputs.inputs }}
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_IMAGE: ${{ steps.dockerhub.outcome == 'success' && env.DOCKERHUB_IMAGE || '' }}
+        run: |
+          echo "dockerhub-image=$DOCKERHUB_IMAGE" >>"$GITHUB_OUTPUT"
+
+          # GHCR answers 404 for a package that does not exist yet; any other answer, such as an
+          # expired token, must not look like a missing tag
+          status=$(curl -sS -o "$RUNNER_TEMP/pkg.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/unbound-docker")
+          case $status in
+            200) package=true ;;
+            404) package=false ;;
+            *)
+              echo "::error::Could not read the package: HTTP $status $(cat "$RUNNER_TEMP/pkg.json")"
+              exit 1
+              ;;
+          esac
+
+          # Prints the raw index of a tag. Returns 1 only when the registry says the tag does not
+          # exist, and 2 on any other error, which stops the run instead of publishing a tag again.
+          inspect() {
+            local out
+            if [[ "$package" == false ]]; then
+              return 1
+            fi
+            if out=$(docker buildx imagetools inspect --raw "$IMAGE:$1" 2>&1); then
+              printf '%s\n' "$out"
+            elif grep -qiE 'not found|manifest unknown' <<<"$out"; then
+              return 1
+            else
+              echo "::error::Could not inspect $IMAGE:$1: $out" >&2
+              return 2
+            fi
+          }
+          # Sets $index to the raw index of a tag and returns 0, or returns 1 when it is missing
+          lookup() {
+            local rc=0
+            index=$(inspect "$1") || rc=$?
+            if ((rc == 2)); then exit 1; fi
+            return "$rc"
+          }
+
+          # Versions get a new revision only when their inputs changed
+          tag=$VERSION
+          last=
+          published=()
+          n=1
+          while lookup "$tag"; do
+            last=$index
+            published+=("$tag")
+            n=$((n + 1))
+            tag="$VERSION-r$n"
+          done
+          if [[ -n "$last" ]] && [[ "$(jq -r --arg k "$INPUTS_KEY" '.annotations[$k] // ""' <<<"$last")" == "$INPUTS" ]]; then
+            echo "The last tag of $VERSION has the same inputs"
+            tag=
+          fi
+          echo "Publishing: ${tag:-nothing}"
+
+          # Tags that GHCR has and Docker Hub lacks are copied there by digest. latest is left to
+          # the release job when this run publishes a new tag.
+          mirror=()
+          if [[ -n "$DOCKERHUB_IMAGE" ]]; then
+            candidates=("${published[@]}")
+            [[ -n "$tag" ]] || candidates+=(latest)
+            for t in "${candidates[@]}"; do
+              lookup "$t" || continue
+              out=
+              if out=$(docker buildx imagetools inspect --raw "$DOCKERHUB_IMAGE:$t" 2>&1); then
+                continue
+              elif ! grep -qiE 'not found|manifest unknown|denied|unauthorized' <<<"$out"; then
+                echo "::error::Could not inspect $DOCKERHUB_IMAGE:$t: $out"
+                exit 1
+              fi
+              mirror+=("$t")
+            done
+          fi
+          mirror_json=$(printf '%s\n' "${mirror[@]}" | jq -Rsc 'split("\n") | map(select(. != ""))')
+          echo "Copying to Docker Hub: $mirror_json"
+          {
+            echo "tag=$tag"
+            echo "mirror=$mirror_json"
+          } >>"$GITHUB_OUTPUT"
+
+  # Builds each architecture on a native runner and runs the image the way the nodes run it
+  test:
+    name: test (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and test
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: .github/scripts/smoke-test.sh build "linux/$ARCH"
+
+  # Builds both architectures into one index and pushes it by digest. This job can push but cannot
+  # sign: it gets no OIDC token. The check job runs the pushed digest on native runners.
+  push:
+    name: push
+    needs: [plan, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # The Docker Hub token is a secret of this environment, which only main can use
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+      packages: write # pushes the image to ghcr.io
+    env:
+      DOCKERHUB_IMAGE: ${{ needs.plan.outputs.dockerhub-image }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ci-image/buildkit.Dockerfile pins both images by digest, and Dependabot updates them
+      - name: Read the BuildKit and binfmt images
+        id: images
+        run: |
+          for name in buildkit binfmt; do
+            ref=$(awk -v n="$name" 'NF == 4 && $1 == "FROM" && $3 == "AS" && $4 == n { print $2 }' ci-image/buildkit.Dockerfile)
+            if [[ ! "$ref" =~ ^[a-z0-9]+/[a-z0-9-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::'ci-image/buildkit.Dockerfile' must pin the image of '$name' by tag and digest"
+              exit 1
+            fi
+            echo "$name=$ref" >>"$GITHUB_OUTPUT"
+          done
+
+      # The compile stage runs on the target platform, so arm64 builds under QEMU on this runner
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: ${{ steps.images.outputs.binfmt }}
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ steps.images.outputs.buildkit }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.DOCKERHUB_IMAGE != ''
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # BuildKit provenance in mode=max records the Dockerfile, the build arguments and the base
+      # image digests. Tags come last, once the digest is attested and signed.
+      - name: Build and push
+        id: push
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          INPUTS: ${{ needs.plan.outputs.inputs }}
+          BUILD_ARGS: ${{ needs.plan.outputs.build-args }}
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          created=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+          args=()
+          while IFS= read -r arg; do args+=(--build-arg "$arg"); done <<<"$BUILD_ARGS"
+          names=$IMAGE
+          if [[ -n "$DOCKERHUB_IMAGE" ]]; then
+            names="$names,$DOCKERHUB_IMAGE"
+          fi
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            "${args[@]}" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.created="$created" \
+            --annotation "index:org.opencontainers.image.title=unbound-docker" \
+            --annotation "index:org.opencontainers.image.description=Unbound DNS-over-TLS forwarder built from the signed NLnet Labs release" \
+            --annotation "index:org.opencontainers.image.source=$SOURCE_URL" \
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "index:org.opencontainers.image.version=$VERSION" \
+            --annotation "index:org.opencontainers.image.created=$created" \
+            --annotation "index:org.opencontainers.image.licenses=BSD-3-Clause" \
+            --annotation "index:$INPUTS_KEY=$INPUTS" \
+            --provenance=mode=max --sbom=false --no-cache \
+            --output "type=image,\"name=$names\",push-by-digest=true,push=true,oci-mediatypes=true,rewrite-timestamp=true" \
+            --metadata-file "$RUNNER_TEMP/metadata.json" \
+            .
+          digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The build reported no image digest: '$digest'"
+            exit 1
+          fi
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+
+  # Runs the pushed digest on each architecture before anything is signed or tagged
+  check:
+    name: check (${{ matrix.arch }})
+    needs: [plan, push]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read # pulls the untagged digest from ghcr.io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Run the pushed image
+        env:
+          DIGEST: ${{ needs.push.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest: '$DIGEST'"
+            exit 1
+          fi
+          .github/scripts/smoke-test.sh image "$IMAGE@$DIGEST"
+
+  # syft is a third-party binary that the action downloads at run time, so it runs without any
+  # permission or login and hands the SBOM to the release job as an artifact
+  sbom:
+    name: sbom
+    needs: [push, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE }}@${{ needs.push.outputs.digest }}
+          syft-version: v1.57.2
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom.spdx.json
+          retention-days: 1
+          if-no-files-found: error
+
+  # The only job that can sign: it attests and signs the digest that the push job left in the
+  # registries, checks it the way consumers do, and only then tags it
+  release:
+    name: release
+    needs: [plan, push, check, sbom]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      packages: write # pushes the attestations, the signature and the tags to ghcr.io
+      id-token: write # gets the OIDC token for the Sigstore certificates of attest and cosign
+      attestations: write # stores the provenance and SBOM attestations on GitHub
+      artifact-metadata: write # actions/attest records where the image is stored
+    env:
+      DOCKERHUB_IMAGE: ${{ needs.plan.outputs.dockerhub-image }}
+      DIGEST: ${{ needs.push.outputs.digest }}
+    steps:
+      - name: Check the digest
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest: '$DIGEST'"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: ${{ runner.temp }}/sbom
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.DOCKERHUB_IMAGE != ''
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # SLSA build provenance, signed with a Sigstore certificate for this workflow and stored both
+      # on GitHub and next to the image in each registry
+      - name: Attest the provenance (GHCR)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+
+      - name: Attest the provenance (Docker Hub)
+        if: env.DOCKERHUB_IMAGE != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.DOCKERHUB_IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+
+      - name: Attest the SBOM (GHCR)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          sbom-path: ${{ runner.temp }}/sbom/sbom.spdx.json
+          push-to-registry: true
+
+      - name: Attest the SBOM (Docker Hub)
+        if: env.DOCKERHUB_IMAGE != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.DOCKERHUB_IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          sbom-path: ${{ runner.temp }}/sbom/sbom.spdx.json
+          push-to-registry: true
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless signature of the digest: the certificate names this workflow, and the signature is
+      # logged in the public Rekor transparency log
+      - name: Sign the image
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          if [[ -n "$DOCKERHUB_IMAGE" ]]; then
+            cosign sign --yes "$DOCKERHUB_IMAGE@$DIGEST"
+          fi
+
+      # Checks what consumers check, as the README describes it
+      - name: Verify the signature and the attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for image in "$IMAGE" ${DOCKERHUB_IMAGE:+"$DOCKERHUB_IMAGE"}; do
+            cosign verify "$image@$DIGEST" \
+              --certificate-identity "https://github.com/$REPO/.github/workflows/build-image.yml@refs/heads/main" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+            for predicate in https://slsa.dev/provenance/v1 https://spdx.dev/Document/v2.3; do
+              gh attestation verify "oci://$image@$DIGEST" --repo "$REPO" \
+                --signer-workflow "$REPO/.github/workflows/build-image.yml" \
+                --source-ref refs/heads/main --deny-self-hosted-runners \
+                --predicate-type "$predicate"
+            done
+          done
+
+      # GHCR is the record that the plan job reads, so its tags come last. Version tags never move:
+      # if a registry already has one on another digest, the run stops.
+      - name: Tag the image
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          for image in ${DOCKERHUB_IMAGE:+"$DOCKERHUB_IMAGE"} "$IMAGE"; do
+            tags=(-t "$image:latest")
+            if current=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest.Digest}}' 2>&1); then
+              current=$(tr -d '"' <<<"$current")
+              if [[ "$current" != "$DIGEST" ]]; then
+                echo "::error::$image:$TAG already points to $current, not to $DIGEST"
+                exit 1
+              fi
+            elif grep -qiE 'not found|manifest unknown' <<<"$current"; then
+              tags+=(-t "$image:$TAG")
+            else
+              echo "::error::Could not inspect $image:$TAG: $current"
+              exit 1
+            fi
+            docker buildx imagetools create "${tags[@]}" "$image@$DIGEST"
+            got=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            if [[ "$got" != "$DIGEST" ]]; then
+              echo "::error::$image:$TAG points to $got, expected $DIGEST"
+              exit 1
+            fi
+          done
+
+  # Copies tags that GHCR has and Docker Hub lacks, by digest, and signs the copies. The
+  # attestations of a digest are stored on GitHub, so gh attestation verify finds them there too.
+  mirror:
+    name: mirror
+    needs: plan
+    if: needs.plan.outputs.mirror != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+      packages: read # reads the images from ghcr.io
+      id-token: write # gets the OIDC token for the Sigstore certificate of cosign
+    env:
+      DOCKERHUB_IMAGE: ${{ needs.plan.outputs.dockerhub-image }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Copy, sign and verify
+        env:
+          TAGS: ${{ needs.plan.outputs.mirror }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for tag in $(jq -r '.[]' <<<"$TAGS"); do
+            if [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Unexpected tag '$tag'"
+              exit 1
+            fi
+            digest=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::$IMAGE:$tag has no digest: '$digest'"
+              exit 1
+            fi
+            # Only an image that this workflow built, signed and attested is copied and signed again
+            cosign verify "$IMAGE@$digest" \
+              --certificate-identity "https://github.com/$REPO/.github/workflows/build-image.yml@refs/heads/main" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+            gh attestation verify "oci://$IMAGE@$digest" --repo "$REPO" \
+              --signer-workflow "$REPO/.github/workflows/build-image.yml" \
+              --source-ref refs/heads/main --deny-self-hosted-runners
+            docker buildx imagetools create -t "$DOCKERHUB_IMAGE:$tag" "$IMAGE@$digest"
+            got=$(docker buildx imagetools inspect "$DOCKERHUB_IMAGE:$tag" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            if [[ "$got" != "$digest" ]]; then
+              echo "::error::$DOCKERHUB_IMAGE:$tag points to $got, expected $digest"
+              exit 1
+            fi
+            cosign sign --yes "$DOCKERHUB_IMAGE@$digest"
+            echo "$DOCKERHUB_IMAGE:$tag = $digest"
+          done
+
+  # Fails the run when Docker Hub is configured but the plan job could not log in, so a broken
+  # token shows up as a failed run while the GHCR image still goes out
+  docker-hub:
+    name: docker-hub
+    needs: [plan, release, mirror]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      vars.DOCKERHUB_REPOSITORY != '' && needs.plan.outputs.dockerhub-image == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the failed login
+        run: |
+          echo "::error::Could not log in to Docker Hub: the image went to GHCR only, and the next run that logs in copies it"
+          exit 1

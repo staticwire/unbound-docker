@@ -1,0 +1,243 @@
+name: Update
+
+# Proposes a new Unbound release and the newest Alpine packages in a pull request every day. The
+# pull request merges itself once CI passes, and publish.yml publishes it as a new tag.
+on:
+  schedule:
+    - cron: "11 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  BRANCH: update-versions
+
+jobs:
+  # Alpine mirrors keep only the newest build of each package, so the list comes from a build
+  # without cache on each architecture, and both must agree
+  packages:
+    name: packages (${{ matrix.arch }})
+    if: github.repository == 'staticwire/unbound-docker'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List the Alpine packages
+        run: docker buildx build --no-cache --pull --target packages --output "type=local,dest=$RUNNER_TEMP/out" .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/alpine-packages.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  update:
+    name: update
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The key of the App is a secret of this environment, which only main can use
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+      pull-requests: read # finds the open pull request of the update branch
+      issues: write # reports a failed run or a pull request that does not merge
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: ${{ runner.temp }}/packages
+
+      - name: Resolve the newest inputs
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          proposal=$RUNNER_TEMP/proposal
+          mkdir "$proposal"
+          # Mirrors of the two architectures can differ for the hours a new build takes to reach
+          # both; the next run proposes the list once they agree
+          if ! cmp -s "$RUNNER_TEMP/packages/packages-amd64/alpine-packages.txt" "$RUNNER_TEMP/packages/packages-arm64/alpine-packages.txt"; then
+            diff -u "$RUNNER_TEMP/packages/packages-amd64/alpine-packages.txt" "$RUNNER_TEMP/packages/packages-arm64/alpine-packages.txt" || true
+            echo "::warning::amd64 and arm64 install different Alpine packages; alpine-packages.txt stays as it is"
+            cp alpine-packages.txt "$proposal/"
+          else
+            cp "$RUNNER_TEMP/packages/packages-amd64/alpine-packages.txt" "$proposal/"
+          fi
+          .github/scripts/resolve-latest.sh versions.env >"$proposal/versions.env"
+          # The proposal must pass the same checks as the publish run
+          cp Dockerfile unbound.conf nlnetlabs-signing-key.asc "$proposal/"
+          .github/scripts/read-versions.sh "$proposal/versions.env" >/dev/null
+
+          details=()
+          old=$(sed -n 's/^UNBOUND_VERSION=//p' versions.env)
+          new=$(sed -n 's/^UNBOUND_VERSION=//p' "$proposal/versions.env")
+          if [[ "$old" != "$new" ]]; then
+            details+=("Unbound $old -> $new")
+          fi
+          # One line per package that moved, from the two sorted lists
+          while IFS= read -r line; do
+            details+=("$line")
+          done < <(diff alpine-packages.txt "$proposal/alpine-packages.txt" | sed -n 's/^< \(.*\)/removed \1/p; s/^> \(.*\)/added \1/p')
+          if cmp -s versions.env "$proposal/versions.env" && cmp -s alpine-packages.txt "$proposal/alpine-packages.txt"; then
+            echo "versions.env and alpine-packages.txt are up to date"
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$old" != "$new" ]] && ! cmp -s alpine-packages.txt "$proposal/alpine-packages.txt"; then
+            message="chore(deps): update Unbound and Alpine packages"
+          elif [[ "$old" != "$new" ]]; then
+            message="chore(deps): update Unbound to $new"
+          else
+            message="chore(deps): update the Alpine packages"
+          fi
+          {
+            echo "details<<EOF_DETAILS"
+            printf -- '- %s\n' "${details[@]}"
+            echo "EOF_DETAILS"
+            echo "changed=true"
+            echo "message=$message"
+          } >>"$GITHUB_OUTPUT"
+
+      # GitHub runs the CI of a pull request opened with the workflow token only after an approval,
+      # and main requires that CI; a pull request of the App runs it at once
+      - name: Create the token of the App
+        id: app-token
+        if: steps.resolve.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The API makes the commit, so GitHub signs it and no credential is written to disk. The
+      # commit has main as its parent and replaces the branch in one step. Branches that already
+      # propose the same files stay as they are, so their CI run and auto-merge go on.
+      - name: Commit to the update branch
+        id: commit
+        if: steps.resolve.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          MESSAGE: ${{ steps.resolve.outputs.message }}
+        run: |
+          files=(versions.env alpine-packages.txt)
+          proposal=$RUNNER_TEMP/proposal
+          same=true
+          for f in "${files[@]}"; do
+            if ! proposed=$(gh api "repos/$REPO/contents/$f?ref=$BRANCH" -H "Accept: application/vnd.github.raw" 2>/dev/null) ||
+              [[ "$proposed" != "$(cat "$proposal/$f")" ]]; then
+              same=false
+            fi
+          done
+          if [[ "$same" == true && "$(gh api "repos/$REPO/compare/main...$BRANCH" --jq .behind_by)" == 0 ]]; then
+            echo "$BRANCH already proposes these files"
+            echo "updated=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          main=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          base_tree=$(gh api "repos/$REPO/git/commits/$main" --jq .tree.sha)
+          entries=()
+          for f in "${files[@]}"; do
+            blob=$(gh api "repos/$REPO/git/blobs" -f encoding=base64 \
+              -f content="$(base64 -w0 "$proposal/$f")" --jq .sha)
+            entries+=("$(jq -nc --arg path "$f" --arg blob "$blob" '{path: $path, mode: "100644", type: "blob", sha: $blob}')")
+          done
+          tree=$(printf '%s\n' "${entries[@]}" | jq -s --arg base "$base_tree" '{base_tree: $base, tree: .}' |
+            gh api "repos/$REPO/git/trees" --input - --jq .sha)
+          commit=$(jq -n --arg msg "$MESSAGE" --arg tree "$tree" --arg parent "$main" \
+            '{message: $msg, tree: $tree, parents: [$parent]}' |
+            gh api "repos/$REPO/git/commits" --input - --jq .sha)
+          if gh api "repos/$REPO/git/ref/heads/$BRANCH" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$REPO/git/refs/heads/$BRANCH" -f sha="$commit" -F force=true >/dev/null
+          else
+            gh api "repos/$REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" >/dev/null
+          fi
+          echo "updated=true" >>"$GITHUB_OUTPUT"
+
+      - name: Open the pull request
+        if: steps.commit.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          MESSAGE: ${{ steps.resolve.outputs.message }}
+          DETAILS: ${{ steps.resolve.outputs.details }}
+        run: |
+          owner=${REPO%%/*}
+          number=$(gh api "repos/$REPO/pulls?state=open&head=$owner:$BRANCH" --jq '.[0].number // empty')
+          body=$(printf 'Proposed by the Update workflow. CI checks every input before the merge.\n\n%s\n' "$DETAILS")
+          if [[ -z "$number" ]]; then
+            number=$(gh api "repos/$REPO/pulls" -f title="$MESSAGE" -f head="$BRANCH" -f base=main \
+              -f body="$body" --jq .number)
+          else
+            gh api -X PATCH "repos/$REPO/pulls/$number" -f title="$MESSAGE" -f body="$body" >/dev/null
+          fi
+          echo "Pull request #$number"
+          if ! gh pr merge "$number" --repo "$REPO" --auto --squash --subject "$MESSAGE" --body ""; then
+            echo "::warning::Could not turn on auto-merge for #$number"
+          fi
+
+      # Proposals whose CI fails stay open and come back every day while the image ages; an issue
+      # says so after two days
+      - name: Check that the update merges
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          owner=${REPO%%/*}
+          pr=$(gh api "repos/$REPO/pulls?state=open&head=$owner:$BRANCH" --jq '.[0] | select(.) | "\(.number) \(.created_at)"')
+          if [[ -n "$pr" ]]; then
+            number=${pr%% *}
+            created=$(date -u -d "${pr#* }" +%s)
+            if (($(date -u +%s) - created > 2 * 24 * 3600)); then
+              .github/scripts/report-issue.sh "Update is stuck" \
+                "Pull request #$number has not merged for more than two days; its checks show why."
+            fi
+          fi
+
+  report:
+    name: report
+    needs: [packages, update]
+    if: failure() && github.repository == 'staticwire/unbound-docker'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # opens or comments on the issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Report the failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/report-issue.sh "Update failed" "$RUN_URL"
