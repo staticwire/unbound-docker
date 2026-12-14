@@ -44,17 +44,17 @@ run() {
 }
 
 # Version, modules and linked libraries: DoH needs libnghttp2, DoQ libngtcp2, DNSCrypt
-# libsodium, dnstap libprotobuf-c, and the Redis backend of cachedb libhiredis
+# libsodium, dnstap libprotobuf-c, the Redis backend of cachedb libhiredis, and ipset libmnl
 info=$(run --entrypoint unbound "$image" -V)
 grep -qx "Version $version" <<<"$info" || fail "expected Unbound $version: $(head -1 <<<"$info")"
-grep -qx 'Linked modules: dns64 cachedb subnetcache respip validator iterator' <<<"$info" ||
+grep -qx 'Linked modules: dns64 cachedb subnetcache ipset respip validator iterator' <<<"$info" ||
   fail "unexpected modules: $(grep 'Linked modules' <<<"$info")"
 grep -qx 'DNSCrypt feature available' <<<"$info" || fail "DNSCrypt is not built in"
 libs=$(run --entrypoint ldd "$image" /usr/sbin/unbound | awk '{ print $1 }' | sort)
-wanted='libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7|libnghttp2\.so\.[0-9]+|libprotobuf-c\.so\.[0-9]+|libhiredis\.so\.[0-9.]+|libsodium\.so\.[0-9]+|libngtcp2\.so\.[0-9]+|libngtcp2_crypto_ossl\.so\.[0-9]+'
+wanted='libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7|libnghttp2\.so\.[0-9]+|libprotobuf-c\.so\.[0-9]+|libhiredis\.so\.[0-9.]+|libsodium\.so\.[0-9]+|libngtcp2\.so\.[0-9]+|libngtcp2_crypto_ossl\.so\.[0-9]+|libmnl\.so\.[0-9]+'
 extra=$(grep -vxE "/lib/ld-musl-[a-z0-9_]+\.so\.1|libc\.musl-[a-z0-9_]+\.so\.1|$wanted" <<<"$libs" || true)
 [[ -z "$extra" ]] || fail "unbound links libraries it should not: $extra"
-for lib in libnghttp2 libprotobuf-c libhiredis libsodium libngtcp2 libngtcp2_crypto_ossl; do
+for lib in libnghttp2 libprotobuf-c libhiredis libsodium libngtcp2 libngtcp2_crypto_ossl libmnl; do
   grep -q "^$lib\.so\." <<<"$libs" || fail "unbound does not link $lib"
 done
 for tool in unbound-checkconf unbound-control; do
@@ -98,11 +98,44 @@ got=$(query nlnetlabs.nl A)
 [[ "$got" == "NOERROR ad=1" ]] || fail "nlnetlabs.nl A: expected 'NOERROR ad=1', got '$got'"
 got=$(query dnssec-failed.org A)
 [[ "$got" == "SERVFAIL ad=0" ]] || fail "dnssec-failed.org A: expected 'SERVFAIL ad=0', got '$got'"
-got=$(query version.bind TXT CH)
-[[ "$got" == "REFUSED ad=0" ]] || fail "version.bind CH TXT: expected 'REFUSED ad=0', got '$got'"
+for name in version.bind trustanchor.unbound; do
+  got=$(query "$name" TXT CH)
+  [[ "$got" == "REFUSED ad=0" ]] || fail "$name CH TXT: expected 'REFUSED ad=0', got '$got'"
+done
 
-# Own configuration mounted over the default: DoT and DoQ on 853 and DoH on 443 with a throwaway
-# certificate, the subnet module, and unbound-control on a unix socket in a tmpfs.
+# docker-entrypoint gives a thread to each usable CPU, and IPv6 when the kernel has it
+cpus=$(docker exec "$id" nproc)
+grep -qx "docker-entrypoint: $cpus threads, IPv6 yes" <(docker logs "$id" 2>&1) ||
+  fail "expected $cpus threads and IPv6 on start"
+if docker exec "$id" grep -q '^0\{31\}1 ' /proc/net/if_inet6; then
+  grep -qx 'Address: 127.0.0.1' <(docker exec "$id" busybox nslookup -type=a localhost ::1) ||
+    fail "no answer on ::1"
+fi
+quota=smoke-quota-$id
+docker run -d --name "$quota" --read-only --cap-drop ALL --network none --cpus 1.5 "$image" >/dev/null
+sleep 2
+grep -qx 'docker-entrypoint: 2 threads, IPv6 yes' <(docker logs "$quota" 2>&1) ||
+  { docker rm -f "$quota" >/dev/null; fail "expected 2 threads under --cpus 1.5"; }
+docker rm -f "$quota" >/dev/null
+
+# Without IPv6 in the kernel, socket(AF_INET6) fails with EAFNOSUPPORT. The shipped
+# configuration then must answer and log no error about its IPv6 forwarders.
+nov6=$(mktemp -d)
+printf '%s\n' '{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["socket"],"action":"SCMP_ACT_ERRNO","errnoRet":97,"args":[{"index":0,"value":10,"op":"SCMP_CMP_EQ"}]}]}' >"$nov6/seccomp.json"
+docker rm -f "$id" >/dev/null
+docker run -d --name "$id" --network "$id" --read-only --cap-drop ALL --no-healthcheck \
+  --security-opt "seccomp=$nov6/seccomp.json" --entrypoint unbound "$image" -d -p >/dev/null
+rm -rf "$nov6"
+ip=$(docker inspect --format "{{(index .NetworkSettings.Networks \"$id\").IPAddress}}" "$id")
+sleep 2
+got=$(query nlnetlabs.nl A)
+[[ "$got" == "NOERROR ad=1" ]] || fail "without IPv6, nlnetlabs.nl A: expected 'NOERROR ad=1', got '$got'"
+if grep -q 'error:' <(docker logs "$id" 2>&1); then
+  fail "without IPv6 the log has errors"
+fi
+
+# Own configuration with no user or chroot: DoT and DoQ on 853 and DoH on 443 with a throwaway
+# certificate, the subnet module, and unbound-control on a unix socket in a tmpfs
 custom=$(mktemp -d)
 cleanup_custom() {
   cleanup
@@ -124,10 +157,7 @@ server:
     tls-service-key: /etc/unbound/custom/key.pem
     tls-service-pem: /etc/unbound/custom/cert.pem
     access-control: 0.0.0.0/0 allow
-    username: ""
-    chroot: ""
     use-syslog: no
-    logfile: ""
     module-config: "subnetcache validator iterator"
     local-zone: smoke.test. static
     local-data: "smoke.test. A 192.0.2.53"

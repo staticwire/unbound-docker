@@ -48,7 +48,7 @@ jobs:
       - name: shellcheck
         env:
           IMAGE: ${{ steps.images.outputs.shellcheck }}
-        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$IMAGE" .github/scripts/*.sh
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$IMAGE" docker-entrypoint.sh .github/scripts/*.sh
 
       - name: Check the Python helper
         run: python3 -I -m py_compile .github/scripts/dns-query.py

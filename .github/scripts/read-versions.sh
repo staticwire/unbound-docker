@@ -53,8 +53,8 @@ fi
 
 inputs=$({
   grep -vE '^[[:space:]]*(#|$)' "$file" "$root/Dockerfile"
-  cat "$root/alpine-packages.txt" "$root/unbound.conf" "$root/nlnetlabs-signing-key.asc" \
-    "$root/ngtcp2-signing-key.asc"
+  cat "$root/alpine-packages.txt" "$root/unbound.conf" "$root/docker-entrypoint.sh" \
+    "$root/nlnetlabs-signing-key.asc" "$root/ngtcp2-signing-key.asc"
 } | sha256sum | cut -d' ' -f1)
 
 echo "version=${value[UNBOUND_VERSION]}"

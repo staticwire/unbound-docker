@@ -90,7 +90,7 @@ jobs:
           fi
           .github/scripts/resolve-latest.sh versions.env >"$proposal/versions.env"
           # The proposal must pass the same checks as the publish run
-          cp Dockerfile unbound.conf nlnetlabs-signing-key.asc ngtcp2-signing-key.asc "$proposal/"
+          cp Dockerfile unbound.conf docker-entrypoint.sh nlnetlabs-signing-key.asc ngtcp2-signing-key.asc "$proposal/"
           .github/scripts/read-versions.sh "$proposal/versions.env" >/dev/null
 
           details=()
