@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # check=skip=InvalidDefaultArgInFrom
 
 # Unbound built from the signed NLnet Labs release on Alpine; unbound.conf makes it a DNS-over-TLS
@@ -158,6 +157,9 @@ RUN set -eu; \
     done; \
     strip /out/usr/sbin/*; \
     install -D -m 0644 LICENSE /out/usr/share/doc/unbound/LICENSE
+# The compiler and headers that built the binaries, with their versions
+RUN install -d /out/usr/share/doc/unbound-docker && \
+    apk info -v | sort > /out/usr/share/doc/unbound-docker/build-packages.txt
 
 # Alpine keeps only the newest version of each package on its mirrors, so the image takes what
 # the mirror has on the day of the build, and alpine-packages.txt records exactly that.
