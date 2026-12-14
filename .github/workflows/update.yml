@@ -235,9 +235,44 @@ jobs:
             fi
           fi
 
+      # Healthchecks.io mails when no ping arrives in time, which covers runs that never start
+      - name: Ping Healthchecks.io
+        env:
+          PING_URL: ${{ secrets.HEALTHCHECKS_PING_URL }}
+        run: curl -fsS -m 10 --retry 5 -o /dev/null "${PING_URL:?}"
+
+  # GitHub turns off the schedules of a public repository after 60 days without activity; this
+  # job enables them every day
+  schedules:
+    name: schedules
+    if: github.repository == 'staticwire/unbound-docker'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: release
+      deployment: false
+    permissions: {}
+    steps:
+      - name: Create the token of the App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-actions: write
+
+      - name: Enable the scheduled workflows
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for workflow in update.yml publish.yml codeql.yml; do
+            gh api -X PUT "repos/$REPO/actions/workflows/$workflow/enable"
+          done
+
   report:
     name: report
-    needs: [packages, update]
+    needs: [packages, update, schedules]
     if: failure() && github.repository == 'staticwire/unbound-docker'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
