@@ -12,7 +12,7 @@ The shipped [`unbound.conf`](unbound.conf) makes the image a DNS-over-TLS forwar
 
 - Queries go to Cloudflare (`1.1.1.1`, `1.0.0.1`) and Google (`8.8.8.8`, `8.8.4.4`) over TLS on port 853, with the certificate name checked.
 - Unbound validates DNSSEC itself, with the root keys of the Alpine package `dnssec-root`.
-- It listens on port 53 over IPv4 and answers localhost, the private ranges `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, and the shared range `100.64.0.0/10` of carrier-grade NAT and Tailscale.
+- It listens on port 53 over IPv4 and answers localhost and the private ranges `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10`.
 - Expired cache entries answer while the upstreams are unreachable (RFC 8767).
 
 ## Usage
