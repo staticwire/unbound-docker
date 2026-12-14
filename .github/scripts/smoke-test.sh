@@ -150,6 +150,7 @@ kdig=$(awk 'NF == 4 && $1 == "FROM" && $3 == "AS" && $4 == "kdig" { print $2 }' 
 if [[ ! "$kdig" =~ ^[a-z0-9]+/[a-z0-9-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
   fail "ci-image/test.Dockerfile must pin the image of kdig by tag and digest"
 fi
+docker pull -q "$kdig" >/dev/null
 for transport in "+tls 853 DoT" "+https 443 DoH" "+quic 853 DoQ"; do
   read -r flag port name <<<"$transport"
   got=$(docker run --rm --network "$id" --entrypoint kdig "$kdig" @"$ip" -p "$port" "$flag" +short \
