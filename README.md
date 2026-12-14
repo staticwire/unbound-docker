@@ -88,6 +88,12 @@ docker exec <container> unbound-control -c /etc/unbound/custom.conf status
 - Rebuilds for the same Unbound get `<version>-r2`, `-r3`, ...
 - `latest` follows the newest image.
 
+The label `org.opencontainers.image.version` holds the tag, and `io.github.staticwire.unbound-docker.unbound.version` and `io.github.staticwire.unbound-docker.ngtcp2.version` hold the releases inside:
+
+```sh
+docker inspect -f '{{json .Config.Labels}}' unbound
+```
+
 Alpine fixes reach `latest` and the newest `-rN`, never an older tag.
 
 ## Verify

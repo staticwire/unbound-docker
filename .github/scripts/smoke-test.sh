@@ -50,6 +50,11 @@ grep -qx "Version $version" <<<"$info" || fail "expected Unbound $version: $(hea
 grep -qx 'Linked modules: dns64 cachedb subnetcache ipset respip validator iterator' <<<"$info" ||
   fail "unexpected modules: $(grep 'Linked modules' <<<"$info")"
 grep -qx 'DNSCrypt feature available' <<<"$info" || fail "DNSCrypt is not built in"
+for name in unbound ngtcp2; do
+  want=$(sed -n "s/^${name^^}_VERSION=//p" <<<"$out")
+  got=$(docker image inspect "$image" --format "{{index .Config.Labels \"io.github.staticwire.unbound-docker.$name.version\"}}")
+  [[ -n "$want" && "$got" == "$want" ]] || fail "the $name label says '$got', not '$want'"
+done
 libs=$(run --entrypoint ldd "$image" /usr/sbin/unbound | awk '{ print $1 }' | sort)
 wanted='libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7|libnghttp2\.so\.[0-9]+|libprotobuf-c\.so\.[0-9]+|libhiredis\.so\.[0-9.]+|libsodium\.so\.[0-9]+|libngtcp2\.so\.[0-9]+|libngtcp2_crypto_ossl\.so\.[0-9]+|libmnl\.so\.[0-9]+'
 extra=$(grep -vxE "/lib/ld-musl-[a-z0-9_]+\.so\.1|libc\.musl-[a-z0-9_]+\.so\.1|$wanted" <<<"$libs" || true)
