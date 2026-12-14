@@ -183,13 +183,16 @@ COPY --from=package-list /alpine-packages.txt /
 # works on a read-only root. Docker lets any user bind port 53 inside the container.
 FROM base AS runtime
 ARG UNBOUND_VERSION
+ARG NGTCP2_VERSION
 LABEL org.opencontainers.image.title="unbound-docker" \
       org.opencontainers.image.description="Unbound DNS resolver built from the signed NLnet Labs release" \
       org.opencontainers.image.source="https://github.com/staticwire/unbound-docker" \
       org.opencontainers.image.url="https://github.com/staticwire/unbound-docker" \
       org.opencontainers.image.documentation="https://github.com/staticwire/unbound-docker#readme" \
       org.opencontainers.image.version="${UNBOUND_VERSION}" \
-      org.opencontainers.image.licenses="BSD-3-Clause"
+      org.opencontainers.image.licenses="BSD-3-Clause" \
+      io.github.staticwire.unbound-docker.unbound.version="${UNBOUND_VERSION}" \
+      io.github.staticwire.unbound-docker.ngtcp2.version="${NGTCP2_VERSION}"
 COPY alpine-packages.txt /tmp/alpine-packages.txt
 RUN set -eu; \
     apk info -v | sort > /tmp/installed; \
