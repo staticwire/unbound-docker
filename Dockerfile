@@ -88,9 +88,10 @@ RUN set -eu; \
     tar -xzf "${tarball}" -C /src --strip-components=1 --no-same-owner
 
 # The flags of Debian's hardening=+all: fortify, stack protector, stack clash protection, PIE,
-# RELRO and BIND_NOW, CET on amd64 and branch protection on arm64. The features match the unbound
-# package of Alpine plus DNSCrypt, and DNS-over-QUIC through ngtcp2 on the QUIC API of OpenSSL
-# 3.5, which Alpine does not build. Every option is named, so changed defaults upstream change nothing.
+# RELRO, BIND_NOW, CET on amd64 and PAC with BTI on arm64. musl carries no CET or BTI marking, so
+# of these three only PAC works, on CPUs that have it. The features match the unbound package of
+# Alpine plus DNSCrypt, and DNS-over-QUIC through ngtcp2 on the QUIC API of OpenSSL 3.5, which
+# Alpine does not build. Every option is named, so changed defaults upstream change nothing.
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
 ARG TARGETARCH
 RUN apk add --no-cache build-base linux-headers pkgconf openssl-dev libevent-dev expat-dev \
