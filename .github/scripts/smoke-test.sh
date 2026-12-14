@@ -61,6 +61,8 @@ for tool in unbound-checkconf unbound-control; do
   run --entrypoint "$tool" "$image" -h >/dev/null 2>&1 || [[ $? == 1 ]] || fail "$tool does not run"
 done
 run --entrypoint unbound-checkconf "$image" >/dev/null || fail "unbound-checkconf rejects the configuration"
+run --entrypoint grep "$image" -q '^gcc-[0-9]' /usr/share/doc/unbound-docker/build-packages.txt ||
+  fail "build-packages.txt does not list the compiler"
 
 # The trust anchor must hold the root KSK of 2024 (key tag 38696)
 run --entrypoint cat "$image" /usr/share/dnssec-root/trusted-key.key | python3 -I -c '

@@ -71,7 +71,8 @@ docker exec <container> unbound-control -c /etc/unbound/custom.conf status
 ## Limits
 
 - The health check asks `127.0.0.1:53` for `localhost`. Configurations that do not listen there leave the container unhealthy; run them with `--no-healthcheck` or set `--health-cmd`.
-- With `--network host` the host's `net.ipv4.ip_unprivileged_port_start` applies, 1024 by default, so uid 10001 cannot bind port 53. Use a port above 1024 or `--user 0`.
+- Docker passes connections to a published port that arrive over IPv6 through its userland proxy, and Unbound sees them from the bridge gateway, which `access-control` allows. Publish port 53 on an IPv4 address of the host: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
+- With `--network host` the host's `net.ipv4.ip_unprivileged_port_start` applies, 1024 by default, so uid 10001 cannot bind port 53. Use a port above 1024 or `--user 0 --cap-add NET_BIND_SERVICE`. Every host of the allowed ranges that reaches the host's interfaces can then query it.
 - `trust-anchor-file` is only read. Root key changes reach the image through new `dnssec-root` packages and a new revision tag. `auto-trust-anchor-file` needs a writable volume.
 
 ## Tags
@@ -80,7 +81,7 @@ docker exec <container> unbound-control -c /etc/unbound/custom.conf status
 - Rebuilds with newer Alpine packages or build files for the same Unbound get `<version>-r2`, `-r3`, ...
 - `latest` follows the newest image.
 
-Pin a digest to keep an image fixed. Alpine fixes reach `latest` and the newest `-rN`, never an older tag. Every day the update workflow proposes new Unbound releases and Alpine packages in pull requests that CI tests on both architectures before they merge.
+Pin a digest to keep an image fixed. Alpine fixes reach `latest` and the newest `-rN`, never an older tag. Every day the update workflow proposes new Unbound and ngtcp2 releases and Alpine packages in pull requests that CI tests on both architectures before they merge.
 
 ## Verify
 
@@ -96,8 +97,11 @@ Provenance (SLSA Build Level 3) and SBOM:
 
 ```sh
 gh attestation verify oci://ghcr.io/staticwire/unbound-docker@<digest> --repo staticwire/unbound-docker \
-  --signer-workflow staticwire/unbound-docker/.github/workflows/build-image.yml
+  --signer-workflow staticwire/unbound-docker/.github/workflows/build-image.yml \
+  --source-ref refs/heads/main --deny-self-hosted-runners
 ```
+
+The SBOM lists the Alpine packages and the Unbound and ngtcp2 releases. `/usr/share/doc/unbound-docker/build-packages.txt` in the image lists the Alpine packages that built it.
 
 ## License
 

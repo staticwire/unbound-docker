@@ -1,7 +1,7 @@
 name: Dependabot
 
-# Turns on auto-merge for Dependabot pull requests that only move images to a new digest or patch
-# release; actions and larger image updates wait for review
+# Turns on auto-merge for Dependabot pull requests that only move the lint and test images to a
+# new digest or patch release; actions, build images and larger updates wait for review
 on:
   pull_request:
     branches: [main]
@@ -15,7 +15,11 @@ permissions: {}
 jobs:
   auto-merge:
     name: auto-merge
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'staticwire/unbound-docker'
+    # Updates of fetch-metadata itself never reach this job, which runs with write access
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.repository == 'staticwire/unbound-docker' &&
+      startsWith(github.head_ref, 'dependabot/docker/')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -33,4 +37,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge "$PR" --auto --squash
+          NAMES: ${{ steps.meta.outputs.dependency-names }}
+        run: |
+          # Every image of the update must be a lint or test tool
+          IFS=', ' read -ra names <<<"$NAMES"
+          if ((${#names[@]} == 0)); then
+            echo "::error::The update names no image"
+            exit 1
+          fi
+          for name in "${names[@]}"; do
+            case $name in
+              cznic/knot | koalaman/shellcheck | rhysd/actionlint) ;;
+              *)
+                echo "$name builds or verifies the image, so the update waits for review"
+                exit 0
+                ;;
+            esac
+          done
+          gh pr merge "$PR" --auto --squash

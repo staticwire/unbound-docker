@@ -399,7 +399,7 @@ jobs:
   # permission or login and hands the SBOM to the release job as an artifact
   sbom:
     name: sbom
-    needs: [merge, check]
+    needs: [plan, merge, check]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -409,9 +409,58 @@ jobs:
           image: ${{ env.IMAGE }}@${{ needs.merge.outputs.digest }}
           syft-version: v1.57.2
           format: spdx-json
-          output-file: ${{ runner.temp }}/sbom.spdx.json
+          output-file: ${{ runner.temp }}/syft.spdx.json
           upload-artifact: false
           upload-release-assets: false
+
+      # syft finds only the Alpine packages, so Unbound and ngtcp2, built from their release
+      # tarballs, are added with the CPE names that NVD uses for them
+      - name: Add Unbound and ngtcp2
+        env:
+          BUILD_ARGS: ${{ needs.plan.outputs.build-args }}
+        run: |
+          value() {
+            local v
+            v=$(sed -n "s/^$1=//p" <<<"$BUILD_ARGS")
+            if [[ ! "$v" =~ $2 ]]; then
+              echo "::error::Unexpected $1: '$v'"
+              exit 1
+            fi
+            echo "$v"
+          }
+          semver='^[0-9]+\.[0-9]+\.[0-9]+$'
+          sha='^[0-9a-f]{64}$'
+          uv=$(value UNBOUND_VERSION "$semver")
+          us=$(value UNBOUND_SHA256 "$sha")
+          nv=$(value NGTCP2_VERSION "$semver")
+          ns=$(value NGTCP2_SHA256 "$sha")
+          jq --arg uv "$uv" --arg us "$us" --arg nv "$nv" --arg ns "$ns" '
+            def pkg($id; $name; $version; $sha; $url; $supplier; $license; $cpe; $purl): {
+              name: $name, SPDXID: $id, versionInfo: $version, supplier: $supplier,
+              downloadLocation: $url, filesAnalyzed: false,
+              checksums: [{algorithm: "SHA256", checksumValue: $sha}],
+              sourceInfo: "built from the signed release tarball",
+              licenseConcluded: "NOASSERTION", licenseDeclared: $license, copyrightText: "NOASSERTION",
+              externalRefs: [
+                {referenceCategory: "SECURITY", referenceType: "cpe23Type", referenceLocator: $cpe},
+                {referenceCategory: "PACKAGE-MANAGER", referenceType: "purl", referenceLocator: $purl}
+              ]
+            };
+            (.relationships[] | select(.spdxElementId == "SPDXRef-DOCUMENT" and .relationshipType == "DESCRIBES")
+              | .relatedSpdxElement) as $root
+            | [
+                pkg("SPDXRef-Package-source-unbound"; "unbound"; $uv; $us;
+                  "https://nlnetlabs.nl/downloads/unbound/unbound-\($uv).tar.gz"; "Organization: NLnet Labs";
+                  "BSD-3-Clause"; "cpe:2.3:a:nlnetlabs:unbound:\($uv):*:*:*:*:*:*:*";
+                  "pkg:generic/unbound@\($uv)?download_url=https://nlnetlabs.nl/downloads/unbound/unbound-\($uv).tar.gz"),
+                pkg("SPDXRef-Package-source-ngtcp2"; "ngtcp2"; $nv; $ns;
+                  "https://github.com/ngtcp2/ngtcp2/releases/download/v\($nv)/ngtcp2-\($nv).tar.gz";
+                  "Person: Tatsuhiro Tsujikawa"; "MIT"; "cpe:2.3:a:tatsuhiro-t:ngtcp2:\($nv):*:*:*:*:*:*:*";
+                  "pkg:github/ngtcp2/ngtcp2@v\($nv)")
+              ] as $added
+            | .packages += $added
+            | .relationships += [$added[] | {spdxElementId: $root, relatedSpdxElement: .SPDXID, relationshipType: "CONTAINS"}]
+          ' "$RUNNER_TEMP/syft.spdx.json" >"$RUNNER_TEMP/sbom.spdx.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
