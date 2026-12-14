@@ -22,7 +22,7 @@ Expect an acknowledgment within 7 days. The project has one maintainer, and ther
 In scope:
 
 - `Dockerfile`: any way to build an image from an Unbound or ngtcp2 source tarball that does not carry a valid signature of its pinned key and the SHA-256 that `versions.env` pins, or with Alpine packages other than those `alpine-packages.txt` lists.
-- `unbound.conf`: any way for a client on a network the configuration does not allow to query the resolver, or for an upstream answer to pass without DNSSEC validation or without TLS to the forwarder.
+- `unbound.conf` and `docker-entrypoint.sh`: any way for a client on a network the configuration does not allow to query the resolver, or for an upstream answer to pass without DNSSEC validation or without TLS to the forwarder.
 - `.github/scripts/`: any way for an upstream release to put an unexpected value into `versions.env`, a tag or a build argument.
 - `.github/workflows/`: anything that lets a third party push, re-tag, attest or sign an image of `ghcr.io/staticwire/unbound-docker` or `docker.io/staticwire/unbound`, or leaks a token of the workflows.
 - Provenance, SBOM and signature: anything that makes `cosign verify` or `gh attestation verify` accept an image this repository did not build.

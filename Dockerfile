@@ -90,12 +90,12 @@ RUN set -eu; \
 # The flags of Debian's hardening=+all: fortify, stack protector, stack clash protection, PIE,
 # RELRO, BIND_NOW, CET on amd64 and PAC with BTI on arm64. musl carries no CET or BTI marking, so
 # of these three only PAC works, on CPUs that have it. The features match the unbound package of
-# Alpine plus DNSCrypt, and DNS-over-QUIC through ngtcp2 on the QUIC API of OpenSSL 3.5, which
-# Alpine does not build. Every option is named, so changed defaults upstream change nothing.
+# Alpine plus DNSCrypt, ipset, and DNS-over-QUIC through ngtcp2 on the QUIC API of OpenSSL 3.5,
+# which Alpine does not build. Every option is named, so changed defaults upstream change nothing.
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
 ARG TARGETARCH
 RUN apk add --no-cache build-base linux-headers pkgconf openssl-dev libevent-dev expat-dev \
-    nghttp2-dev hiredis-dev protobuf-c-dev protobuf-c-compiler libsodium-dev
+    nghttp2-dev hiredis-dev protobuf-c-dev protobuf-c-compiler libsodium-dev libmnl-dev
 COPY --from=verify /src/ /src/
 COPY --from=verify-ngtcp2 /src/ /ngtcp2/
 RUN set -eu; \
@@ -128,6 +128,7 @@ RUN set -eu; \
     cp -P /usr/lib/libngtcp2.so.* /usr/lib/libngtcp2_crypto_ossl.so.* /out/usr/lib/; \
     strip --strip-unneeded /out/usr/lib/libngtcp2*.so.*.*; \
     install -D -m 0644 COPYING /out/usr/share/doc/ngtcp2/COPYING
+# The empty user and chroot defaults let any configuration run as an unprivileged user
 WORKDIR /src
 RUN set -eu; \
     CFLAGS="$(cat /tmp/cflags)" \
@@ -135,6 +136,8 @@ RUN set -eu; \
         --prefix=/usr \
         --sysconfdir=/etc \
         --localstatedir=/var \
+        --with-username= \
+        --with-chroot-dir= \
         --enable-pie \
         --enable-relro-now \
         --disable-rpath \
@@ -149,8 +152,8 @@ RUN set -eu; \
         --enable-dnstap \
         --enable-dnscrypt \
         --enable-cachedb \
+        --enable-ipset \
         --disable-ipsecmod \
-        --disable-ipset \
         --disable-systemd; \
     make -j"$(nproc)" unbound unbound-checkconf unbound-control; \
     for bin in unbound unbound-checkconf unbound-control; do \
@@ -167,7 +170,7 @@ RUN install -d /out/usr/share/doc/unbound-docker && \
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS base
 RUN set -eu; \
     apk upgrade --no-cache; \
-    apk add --no-cache libssl3 libevent nghttp2-libs hiredis protobuf-c libsodium \
+    apk add --no-cache libssl3 libevent nghttp2-libs hiredis protobuf-c libsodium libmnl \
         ca-certificates-bundle dnssec-root
 
 FROM base AS package-list
@@ -176,8 +179,8 @@ RUN apk info -v | sort > /alpine-packages.txt
 FROM scratch AS packages
 COPY --from=package-list /alpine-packages.txt /
 
-# Runs as an unprivileged user with no entry in /etc/passwd, and writes nothing to disk, so it
-# works on a read-only root with no tmpfs. Docker lets any user bind port 53 inside the container.
+# Runs as an unprivileged user with no entry in /etc/passwd and writes only to /dev/shm, so it
+# works on a read-only root. Docker lets any user bind port 53 inside the container.
 FROM base AS runtime
 ARG UNBOUND_VERSION
 LABEL org.opencontainers.image.title="unbound-docker" \
@@ -197,6 +200,7 @@ RUN set -eu; \
     rm /tmp/alpine-packages.txt /tmp/installed
 COPY --from=build /out/ /
 COPY unbound.conf /etc/unbound/unbound.conf
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint
 RUN unbound-checkconf && unbound -V
 USER 10001:10001
 EXPOSE 53/udp 53/tcp
@@ -204,4 +208,4 @@ EXPOSE 53/udp 53/tcp
 # control channel. BusyBox nslookup can exit 0 on a refused connection, so the answer is checked.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD busybox nslookup -type=a localhost 127.0.0.1 | grep -qx 'Address: 127.0.0.1'
-ENTRYPOINT ["unbound", "-d", "-p"]
+ENTRYPOINT ["docker-entrypoint"]
