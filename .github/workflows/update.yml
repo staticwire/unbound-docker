@@ -90,31 +90,45 @@ jobs:
           fi
           .github/scripts/resolve-latest.sh versions.env >"$proposal/versions.env"
           # The proposal must pass the same checks as the publish run
-          cp Dockerfile unbound.conf nlnetlabs-signing-key.asc "$proposal/"
+          cp Dockerfile unbound.conf nlnetlabs-signing-key.asc ngtcp2-signing-key.asc "$proposal/"
           .github/scripts/read-versions.sh "$proposal/versions.env" >/dev/null
 
           details=()
-          old=$(sed -n 's/^UNBOUND_VERSION=//p' versions.env)
-          new=$(sed -n 's/^UNBOUND_VERSION=//p' "$proposal/versions.env")
-          if [[ "$old" != "$new" ]]; then
-            details+=("Unbound $old -> $new")
-          fi
+          names=()
+          for pair in "UNBOUND_VERSION:Unbound" "NGTCP2_VERSION:ngtcp2"; do
+            key=${pair%%:*}
+            old=$(sed -n "s/^$key=//p" versions.env)
+            new=$(sed -n "s/^$key=//p" "$proposal/versions.env")
+            if [[ "$old" != "$new" ]]; then
+              names+=("${pair#*:}")
+              details+=("${pair#*:} $old -> $new")
+              moved=$new
+            fi
+          done
           # One line per package that moved, from the two sorted lists
           while IFS= read -r line; do
             details+=("$line")
           done < <(diff alpine-packages.txt "$proposal/alpine-packages.txt" | sed -n 's/^< \(.*\)/removed \1/p; s/^> \(.*\)/added \1/p')
-          if cmp -s versions.env "$proposal/versions.env" && cmp -s alpine-packages.txt "$proposal/alpine-packages.txt"; then
-            echo "versions.env and alpine-packages.txt are up to date"
-            echo "changed=false" >>"$GITHUB_OUTPUT"
-            exit 0
+          if ! cmp -s alpine-packages.txt "$proposal/alpine-packages.txt"; then
+            names+=("Alpine packages")
           fi
-          if [[ "$old" != "$new" ]] && ! cmp -s alpine-packages.txt "$proposal/alpine-packages.txt"; then
-            message="chore(deps): update Unbound and Alpine packages"
-          elif [[ "$old" != "$new" ]]; then
-            message="chore(deps): update Unbound to $new"
-          else
-            message="chore(deps): update the Alpine packages"
-          fi
+          # One line of at most 50 characters; the versions go to the description
+          case ${#names[@]} in
+            0)
+              echo "versions.env and alpine-packages.txt are up to date"
+              echo "changed=false" >>"$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            1)
+              if [[ "${names[0]}" == "Alpine packages" ]]; then
+                message="chore(deps): update the Alpine packages"
+              else
+                message="chore(deps): update ${names[0]} to $moved"
+              fi
+              ;;
+            2) message="chore(deps): update ${names[0]} and ${names[1]}" ;;
+            *) message="chore(deps): update Unbound, ngtcp2 and Alpine" ;;
+          esac
           {
             echo "details<<EOF_DETAILS"
             printf -- '- %s\n' "${details[@]}"

@@ -9,6 +9,8 @@ root=$(dirname "$file")
 declare -A pattern=(
   [UNBOUND_VERSION]='^[0-9]+\.[0-9]+\.[0-9]+$'
   [UNBOUND_SHA256]='^[0-9a-f]{64}$'
+  [NGTCP2_VERSION]='^[0-9]+\.[0-9]+\.[0-9]+$'
+  [NGTCP2_SHA256]='^[0-9a-f]{64}$'
 )
 
 declare -A value=()
@@ -51,7 +53,8 @@ fi
 
 inputs=$({
   grep -vE '^[[:space:]]*(#|$)' "$file" "$root/Dockerfile"
-  cat "$root/alpine-packages.txt" "$root/unbound.conf" "$root/nlnetlabs-signing-key.asc"
+  cat "$root/alpine-packages.txt" "$root/unbound.conf" "$root/nlnetlabs-signing-key.asc" \
+    "$root/ngtcp2-signing-key.asc"
 } | sha256sum | cut -d' ' -f1)
 
 echo "version=${value[UNBOUND_VERSION]}"

@@ -43,18 +43,18 @@ run() {
   docker run --rm --read-only --cap-drop ALL --network none "$@"
 }
 
-# Version, modules and linked libraries: DoH needs libnghttp2, dnstap libprotobuf-c, and the
-# Redis backend of cachedb libhiredis
+# Version, modules and linked libraries: DoH needs libnghttp2, DoQ libngtcp2, DNSCrypt
+# libsodium, dnstap libprotobuf-c, and the Redis backend of cachedb libhiredis
 info=$(run --entrypoint unbound "$image" -V)
 grep -qx "Version $version" <<<"$info" || fail "expected Unbound $version: $(head -1 <<<"$info")"
 grep -qx 'Linked modules: dns64 cachedb subnetcache respip validator iterator' <<<"$info" ||
   fail "unexpected modules: $(grep 'Linked modules' <<<"$info")"
-if grep -q 'DNSCrypt' <<<"$info"; then fail "DNSCrypt is built in"; fi
+grep -qx 'DNSCrypt feature available' <<<"$info" || fail "DNSCrypt is not built in"
 libs=$(run --entrypoint ldd "$image" /usr/sbin/unbound | awk '{ print $1 }' | sort)
-wanted='libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7|libnghttp2\.so\.[0-9]+|libprotobuf-c\.so\.[0-9]+|libhiredis\.so\.[0-9.]+'
+wanted='libssl\.so\.3|libcrypto\.so\.3|libevent-2\.1\.so\.7|libnghttp2\.so\.[0-9]+|libprotobuf-c\.so\.[0-9]+|libhiredis\.so\.[0-9.]+|libsodium\.so\.[0-9]+|libngtcp2\.so\.[0-9]+|libngtcp2_crypto_ossl\.so\.[0-9]+'
 extra=$(grep -vxE "/lib/ld-musl-[a-z0-9_]+\.so\.1|libc\.musl-[a-z0-9_]+\.so\.1|$wanted" <<<"$libs" || true)
 [[ -z "$extra" ]] || fail "unbound links libraries it should not: $extra"
-for lib in libnghttp2 libprotobuf-c libhiredis; do
+for lib in libnghttp2 libprotobuf-c libhiredis libsodium libngtcp2 libngtcp2_crypto_ossl; do
   grep -q "^$lib\.so\." <<<"$libs" || fail "unbound does not link $lib"
 done
 for tool in unbound-checkconf unbound-control; do
@@ -99,8 +99,8 @@ got=$(query dnssec-failed.org A)
 got=$(query version.bind TXT CH)
 [[ "$got" == "REFUSED ad=0" ]] || fail "version.bind CH TXT: expected 'REFUSED ad=0', got '$got'"
 
-# Own configuration mounted over the default: DoH on 443 with a throwaway certificate, the subnet
-# module, and unbound-control on a unix socket in a tmpfs; local data needs no network.
+# Own configuration mounted over the default: DoT and DoQ on 853 and DoH on 443 with a throwaway
+# certificate, the subnet module, and unbound-control on a unix socket in a tmpfs.
 custom=$(mktemp -d)
 cleanup_custom() {
   cleanup
@@ -115,7 +115,10 @@ chmod 0644 "$custom/key.pem"
 cat >"$custom/unbound.conf" <<'EOF'
 server:
     interface: 0.0.0.0@443
+    interface: 0.0.0.0@853
     https-port: 443
+    tls-port: 853
+    quic-port: 853
     tls-service-key: /etc/unbound/custom/key.pem
     tls-service-pem: /etc/unbound/custom/cert.pem
     access-control: 0.0.0.0/0 allow
@@ -142,7 +145,17 @@ done
 status=$(docker exec "$id" unbound-control -c /etc/unbound/custom/unbound.conf status 2>&1 || true)
 grep -q 'is running' <<<"$status" ||
   fail "unbound-control does not reach the server over the unix socket"
-got=$(python3 -I "$here/dns-query.py" "https://$ip/dns-query" smoke.test A)
-[[ "$got" == "NOERROR ad=0" ]] || fail "smoke.test A over DoH: expected 'NOERROR ad=0', got '$got'"
+# kdig checks no certificate here, since the certificate is self-signed
+kdig=$(awk 'NF == 4 && $1 == "FROM" && $3 == "AS" && $4 == "kdig" { print $2 }' "$here/../../ci-image/test.Dockerfile")
+if [[ ! "$kdig" =~ ^[a-z0-9]+/[a-z0-9-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$ ]]; then
+  fail "ci-image/test.Dockerfile must pin the image of kdig by tag and digest"
+fi
+docker pull -q "$kdig" >/dev/null
+for transport in "+tls 853 DoT" "+https 443 DoH" "+quic 853 DoQ"; do
+  read -r flag port name <<<"$transport"
+  got=$(docker run --rm --network "$id" --entrypoint kdig "$kdig" @"$ip" -p "$port" "$flag" +short \
+    +timeout=5 +retry=2 smoke.test A 2>&1 || true)
+  [[ "$got" == "192.0.2.53" ]] || fail "smoke.test A over $name: expected 192.0.2.53, got '$got'"
+done
 
-echo "$image: Unbound $version, healthy, validates DNSSEC over TLS forwarders, serves DoH: OK"
+echo "$image: Unbound $version, healthy, validates DNSSEC over TLS forwarders, serves DoT, DoH, DoQ: OK"

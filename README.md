@@ -12,7 +12,7 @@ The shipped [`unbound.conf`](unbound.conf) makes the image a DNS-over-TLS forwar
 
 - Queries go to Cloudflare (`1.1.1.1`, `1.0.0.1`) and Google (`8.8.8.8`, `8.8.4.4`) over TLS on port 853, with the certificate name checked.
 - Unbound validates DNSSEC itself, with the root keys of the Alpine package `dnssec-root`.
-- It listens on port 53 over IPv4 and answers localhost and the private ranges `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`.
+- It listens on port 53 over IPv4 and answers localhost and the private ranges `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10`.
 - Expired cache entries answer while the upstreams are unreachable (RFC 8767).
 
 ## Usage
@@ -25,7 +25,7 @@ docker run -d --name unbound --restart unless-stopped \
   staticwire/unbound
 ```
 
-Other containers on the network use it with `--dns 172.30.53.53`. The image runs as uid 10001, writes nothing to disk and needs no capability: Docker lets any user bind ports below 1024 inside a container's own network namespace.
+Other containers on the network use it with `--dns 172.30.53.53`. The image runs as uid 10001, writes nothing to disk and needs no capability.
 
 ## Own configuration
 
@@ -39,19 +39,21 @@ docker run -d --read-only --cap-drop ALL \
 
 Own configurations keep `username: ""`, `chroot: ""`, `logfile: ""` and `use-syslog: no` from the shipped one: uid 10001 cannot switch users or chroot, and the image has no syslog daemon.
 
-The build has the features of the Alpine `unbound` package, all off until a configuration turns them on:
+The build has the features of the Alpine `unbound` package plus DNS-over-QUIC and DNSCrypt, all off until a configuration turns them on:
 
 | Feature | Setting |
 | --- | --- |
 | Recursive resolver | no `forward-zone` |
 | DNS-over-TLS for clients | `tls-port`, `tls-service-key`, `tls-service-pem` |
 | DNS-over-HTTPS for clients | `https-port`, `tls-service-key`, `tls-service-pem` |
+| DNS-over-QUIC for clients | `quic-port`, `tls-service-key`, `tls-service-pem` |
+| DNSCrypt for clients | `dnscrypt:` section |
 | dnstap | `dnstap:` section |
 | EDNS Client Subnet | `subnetcache` in `module-config` |
 | Redis cache | `cachedb` in `module-config`, `cachedb:` section |
 | `unbound-control` | `remote-control:` section |
 
-Unbound speaks DNS-over-TLS to upstreams, not DNS-over-HTTPS. The build has no DNS-over-QUIC, DNSCrypt, Python module or `unbound-anchor`.
+Unbound speaks DNS-over-TLS to upstreams, not DNS-over-HTTPS, DNS-over-QUIC or DNSCrypt. DNS-over-QUIC runs on ngtcp2 with the QUIC API of OpenSSL 3.5, which ngtcp2 marks as experimental. The build has no Python module or `unbound-anchor`.
 
 `unbound-control` on a unix socket needs a writable directory, and the socket file permissions decide who can use it:
 
@@ -99,4 +101,4 @@ gh attestation verify oci://ghcr.io/staticwire/unbound-docker@<digest> --repo st
 
 ## License
 
-This repository is MIT. The images contain Unbound (BSD-3-Clause, `/usr/share/doc/unbound/LICENSE`) and Alpine packages under their own licenses.
+This repository is MIT. The images contain Unbound (BSD-3-Clause, `/usr/share/doc/unbound/LICENSE`), ngtcp2 (MIT, `/usr/share/doc/ngtcp2/COPYING`) and Alpine packages under their own licenses.

@@ -19,15 +19,28 @@ ARG UNBOUND_SHA256=
 # key itself is nlnetlabs-signing-key.asc; the build fails when the tarball is signed by any other key.
 ARG UNBOUND_SIGNER=231018690C4D903EF419146AA144323DEAACDF45
 
+ARG NGTCP2_VERSION=
+ARG NGTCP2_SHA256=
+# Primary key of Tatsuhiro Tsujikawa, whose signing subkey signs every ngtcp2 release; the key is
+# ngtcp2-signing-key.asc
+ARG NGTCP2_SIGNER=F4F3B91474D1EB29889BD0EF7E8403D5D673C366
+
 # curlimages/curl provides curl and BusyBox without a package manager
 FROM --platform=$BUILDPLATFORM curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93 AS fetch
 ARG UNBOUND_VERSION
+ARG NGTCP2_VERSION
 WORKDIR /tmp/dl
 RUN set -eu; \
-    : "${UNBOUND_VERSION:?}"; \
+    : "${UNBOUND_VERSION:?}" "${NGTCP2_VERSION:?}"; \
     tarball="unbound-${UNBOUND_VERSION}.tar.gz"; \
     for f in "${tarball}" "${tarball}.asc"; do \
         curl -fsSL --proto '=https' --tlsv1.2 -o "${f}" "https://nlnetlabs.nl/downloads/unbound/${f}"; \
+    done; \
+    mkdir /tmp/ngtcp2; \
+    tarball="ngtcp2-${NGTCP2_VERSION}.tar.gz"; \
+    for f in "${tarball}" "${tarball}.asc"; do \
+        curl -fsSL --proto '=https' --tlsv1.2 -o "/tmp/ngtcp2/${f}" \
+            "https://github.com/ngtcp2/ngtcp2/releases/download/v${NGTCP2_VERSION}/${f}"; \
     done
 
 # Debian ships sqv, the OpenPGP signature verifier of Sequoia that apt uses, so the signature is
@@ -52,22 +65,72 @@ RUN set -eu; \
     mkdir /src; \
     tar -xzf "${tarball}" -C /src --strip-components=1 --no-same-owner
 
+# The primary key of the ngtcp2 signer is DSA-1024 with SHA-1 self-signatures, which sqv rejects,
+# so GnuPG checks this signature; the pinned SHA-256 holds either way.
+FROM --platform=$BUILDPLATFORM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS verify-ngtcp2
+ARG NGTCP2_VERSION
+ARG NGTCP2_SHA256
+ARG NGTCP2_SIGNER
+RUN apk add --no-cache gnupg gpgv
+WORKDIR /tmp/dl
+COPY ngtcp2-signing-key.asc /tmp/key.asc
+COPY --from=fetch /tmp/ngtcp2/ ./
+# gpgv starts no gpg-agent, which would outlive the step and keep it from finishing. VALIDSIG ends
+# with the fingerprint of the primary key whose subkey made the signature.
+RUN set -eu; \
+    tarball="ngtcp2-${NGTCP2_VERSION:?}.tar.gz"; \
+    gpg --dearmor < /tmp/key.asc > /tmp/key.gpg; \
+    gpgv --keyring /tmp/key.gpg --status-fd 1 "${tarball}.asc" "${tarball}" > /tmp/status 2>/dev/null || true; \
+    if ! grep -qE "^\[GNUPG:\] VALIDSIG [0-9A-F]{40} .* ${NGTCP2_SIGNER:?}\$" /tmp/status; then \
+        cat /tmp/status >&2; echo "${tarball} has no valid signature of ${NGTCP2_SIGNER}" >&2; exit 1; \
+    fi; \
+    echo "${NGTCP2_SHA256:?}  ${tarball}" | sha256sum -c; \
+    mkdir /src; \
+    tar -xzf "${tarball}" -C /src --strip-components=1 --no-same-owner
+
 # The flags of Debian's hardening=+all: fortify, stack protector, stack clash protection, PIE,
 # RELRO and BIND_NOW, CET on amd64 and branch protection on arm64. The features match the unbound
-# package of Alpine, and every option is named, so a changed default upstream changes nothing.
+# package of Alpine plus DNSCrypt, and DNS-over-QUIC through ngtcp2 on the QUIC API of OpenSSL
+# 3.5, which Alpine does not build. Every option is named, so changed defaults upstream change nothing.
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
 ARG TARGETARCH
-RUN apk add --no-cache build-base linux-headers openssl-dev libevent-dev expat-dev \
-    nghttp2-dev hiredis-dev protobuf-c-dev protobuf-c-compiler
+RUN apk add --no-cache build-base linux-headers pkgconf openssl-dev libevent-dev expat-dev \
+    nghttp2-dev hiredis-dev protobuf-c-dev protobuf-c-compiler libsodium-dev
 COPY --from=verify /src/ /src/
-WORKDIR /src
+COPY --from=verify-ngtcp2 /src/ /ngtcp2/
 RUN set -eu; \
     case "${TARGETARCH:?}" in \
         amd64) arch_flags=-fcf-protection ;; \
         arm64) arch_flags=-mbranch-protection=standard ;; \
         *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    CFLAGS="-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection ${arch_flags} -Wformat -Werror=format-security" \
+    echo "-O2 -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fstack-clash-protection ${arch_flags} -Wformat -Werror=format-security" > /tmp/cflags
+# ngtcp2 goes to /usr of this stage, where the configure script of Unbound finds it
+WORKDIR /ngtcp2
+RUN set -eu; \
+    CFLAGS="$(cat /tmp/cflags)" LDFLAGS="-Wl,-z,relro,-z,now" \
+    ./configure \
+        --prefix=/usr \
+        --enable-lib-only \
+        --disable-static \
+        --with-openssl \
+        --without-gnutls \
+        --without-boringssl \
+        --without-picotls \
+        --without-wolfssl \
+        --without-libnghttp3 \
+        --without-libev \
+        --without-jemalloc; \
+    make -j"$(nproc)"; \
+    make install; \
+    test -e /usr/lib/libngtcp2_crypto_ossl.so; \
+    install -d /out/usr/lib; \
+    cp -P /usr/lib/libngtcp2.so.* /usr/lib/libngtcp2_crypto_ossl.so.* /out/usr/lib/; \
+    strip --strip-unneeded /out/usr/lib/libngtcp2*.so.*.*; \
+    install -D -m 0644 COPYING /out/usr/share/doc/ngtcp2/COPYING
+WORKDIR /src
+RUN set -eu; \
+    CFLAGS="$(cat /tmp/cflags)" \
     ./configure \
         --prefix=/usr \
         --sysconfdir=/etc \
@@ -80,11 +143,11 @@ RUN set -eu; \
         --without-pyunbound \
         --without-dynlibmodule \
         --with-libnghttp2 \
-        --without-libngtcp2 \
+        --with-libngtcp2=/usr \
         --with-libhiredis \
         --enable-subnet \
         --enable-dnstap \
-        --disable-dnscrypt \
+        --enable-dnscrypt \
         --enable-cachedb \
         --disable-ipsecmod \
         --disable-ipset \
@@ -101,8 +164,8 @@ RUN set -eu; \
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS base
 RUN set -eu; \
     apk upgrade --no-cache; \
-    apk add --no-cache libssl3 libevent nghttp2-libs hiredis protobuf-c ca-certificates-bundle \
-        dnssec-root
+    apk add --no-cache libssl3 libevent nghttp2-libs hiredis protobuf-c libsodium \
+        ca-certificates-bundle dnssec-root
 
 FROM base AS package-list
 RUN apk info -v | sort > /alpine-packages.txt
