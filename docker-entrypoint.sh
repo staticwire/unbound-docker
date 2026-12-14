@@ -27,8 +27,10 @@ fi
 ipv6=no
 [ -e /proc/net/if_inet6 ] && ipv6=yes
 
-conf=/dev/shm/unbound.conf
-if ! {
+# Pods and --ipc share /dev/shm with other processes, so the file goes into a directory of mode 0700
+dir=$(mktemp -d /dev/shm/unbound.XXXXXX 2>/dev/null) || dir=
+conf=$dir/unbound.conf
+if [ -z "$dir" ] || ! {
     echo 'include: "/etc/unbound/unbound.conf"'
     echo 'server:'
     echo "    num-threads: $cpus"
@@ -37,7 +39,7 @@ if ! {
         echo '    interface: ::0'
     fi
 } 2>/dev/null >"$conf"; then
-    echo "docker-entrypoint: cannot write $conf, running /etc/unbound/unbound.conf with one thread and no IPv6" >&2
+    echo "docker-entrypoint: cannot write to /dev/shm, running /etc/unbound/unbound.conf with one thread and no IPv6" >&2
     exec unbound -d -p "$@"
 fi
 echo "docker-entrypoint: $cpus threads, IPv6 $ipv6" >&2
