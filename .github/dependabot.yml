@@ -10,6 +10,9 @@ updates:
       default-days: 7
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      codeql-action:
+        patterns: ["github/codeql-action/*"]
   # The base images of the Dockerfile and the tool images of ci-image/
   - package-ecosystem: "docker"
     directories: ["/", "/ci-image"]
