@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks versions.env and alpine-packages.txt and prints step outputs: version, inputs (SHA-256
+# Checks versions.env and the lists in alpine-packages and prints step outputs: version, inputs (SHA-256
 # over every build input of the image) and build-args; any unexpected value stops the run.
 set -euo pipefail
 
@@ -44,16 +44,30 @@ for key in "${!pattern[@]}"; do
   fi
 done
 
-# Every line of alpine-packages.txt is one installed package as apk info -v prints it
-if ! grep -qE '^libssl3-[0-9]' "$root/alpine-packages.txt" ||
-  grep -vqE '^[a-z0-9][a-z0-9._+-]*-[0-9][0-9a-z._]*-r[0-9]+$' "$root/alpine-packages.txt"; then
-  echo "::error::$root/alpine-packages.txt is not a list of Alpine packages with libssl3 in it" >&2
+# alpine-packages holds one file per architecture, and every line is one installed package as
+# apk info -v prints it
+lists=()
+for list in "$root"/alpine-packages/*.txt; do
+  [[ -e "$list" ]] || break
+  if [[ ! "$(basename "$list")" =~ ^[a-z0-9]+\.txt$ ]] || ! grep -qE '^libssl3-[0-9]' "$list" ||
+    grep -vqE '^[a-z0-9][a-z0-9._+-]*-[0-9][0-9a-z._]*-r[0-9]+$' "$list"; then
+    echo "::error::$list is not a list of Alpine packages with libssl3 in it" >&2
+    exit 1
+  fi
+  lists+=("$list")
+done
+if ((${#lists[@]} == 0)); then
+  echo "::error::$root/alpine-packages has no list" >&2
   exit 1
 fi
 
 inputs=$({
   grep -vE '^[[:space:]]*(#|$)' "$file" "$root/Dockerfile"
-  cat "$root/alpine-packages.txt" "$root/unbound.conf" "$root/docker-entrypoint.sh" \
+  for list in "${lists[@]}"; do
+    basename "$list"
+    cat "$list"
+  done
+  cat "$root/unbound.conf" "$root/docker-entrypoint.sh" \
     "$root/nlnetlabs-signing-key.asc" "$root/ngtcp2-signing-key.asc"
 } | sha256sum | cut -d' ' -f1)
 

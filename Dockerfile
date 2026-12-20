@@ -5,9 +5,10 @@
 #
 # Every input is pinned in versions.env, which the workflows pass as build arguments:
 #   docker buildx build $(sed -n 's/^\([A-Z0-9_]*\)=\(.*\)$/--build-arg \1=\2/p' versions.env) .
-# alpine-packages.txt lists every Alpine package of the image with its version, and the build
-# fails when the Alpine mirror gives anything else. Its content comes from the packages target:
-#   docker buildx build --no-cache --target packages --output type=local,dest=. .
+# alpine-packages/<arch>.txt lists every Alpine package of the image on that architecture with its
+# version, and the build fails when the Alpine mirror gives anything else. The packages target
+# writes the file of the platform it builds for:
+#   docker buildx build --no-cache --platform linux/amd64 --target packages --output type=local,dest=. .
 #
 # The compile stage runs on the target platform, so each architecture builds on its own runner.
 
@@ -165,8 +166,8 @@ RUN set -eu; \
 RUN install -d /out/usr/share/doc/unbound-docker && \
     apk info -v | sort > /out/usr/share/doc/unbound-docker/build-packages.txt
 
-# Alpine keeps only the newest version of each package on its mirrors, so the image takes what
-# the mirror has on the day of the build, and alpine-packages.txt records exactly that.
+# Alpine keeps only the newest version of each package on its mirrors and builds each architecture
+# on its own schedule, so alpine-packages/<arch>.txt records what the mirror has for that architecture.
 FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS base
 RUN set -eu; \
     apk upgrade --no-cache; \
@@ -174,16 +175,18 @@ RUN set -eu; \
         ca-certificates-bundle dnssec-root
 
 FROM base AS package-list
-RUN apk info -v | sort > /alpine-packages.txt
+ARG TARGETARCH
+RUN install -d /alpine-packages && apk info -v | sort > "/alpine-packages/${TARGETARCH:?}.txt"
 
 FROM scratch AS packages
-COPY --from=package-list /alpine-packages.txt /
+COPY --from=package-list /alpine-packages/ /alpine-packages/
 
 # Runs as an unprivileged user with no entry in /etc/passwd and writes only to /dev/shm, so it
 # works on a read-only root. Docker lets any user bind port 53 inside the container.
 FROM base AS runtime
 ARG UNBOUND_VERSION
 ARG NGTCP2_VERSION
+ARG TARGETARCH
 LABEL org.opencontainers.image.title="unbound-docker" \
       org.opencontainers.image.description="Unbound DNS resolver built from the signed NLnet Labs release" \
       org.opencontainers.image.source="https://github.com/staticwire/unbound-docker" \
@@ -193,11 +196,11 @@ LABEL org.opencontainers.image.title="unbound-docker" \
       org.opencontainers.image.licenses="BSD-3-Clause" \
       io.github.staticwire.unbound-docker.unbound.version="${UNBOUND_VERSION}" \
       io.github.staticwire.unbound-docker.ngtcp2.version="${NGTCP2_VERSION}"
-COPY alpine-packages.txt /tmp/alpine-packages.txt
+COPY alpine-packages/${TARGETARCH}.txt /tmp/alpine-packages.txt
 RUN set -eu; \
     apk info -v | sort > /tmp/installed; \
     if ! diff -u /tmp/alpine-packages.txt /tmp/installed >&2; then \
-        echo "the Alpine mirror differs from alpine-packages.txt; rebuild it with --target packages" >&2; \
+        echo "the Alpine mirror differs from alpine-packages/${TARGETARCH}.txt; rebuild it with --target packages" >&2; \
         exit 1; \
     fi; \
     rm /tmp/alpine-packages.txt /tmp/installed
