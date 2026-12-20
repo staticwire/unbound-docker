@@ -1,7 +1,7 @@
 name: Update
 
-# Proposes a new Unbound release and the newest Alpine packages in a pull request every day. The
-# pull request merges itself once CI passes, and publish.yml publishes it as a new tag.
+# Proposes a new Unbound release and the newest Alpine packages in a pull request every day and
+# turns on auto-merge for it and for Dependabot; publish.yml publishes what changes the image.
 on:
   schedule:
     - cron: "11 4 * * *"
@@ -275,9 +275,40 @@ jobs:
             gh api -X PUT "repos/$REPO/actions/workflows/$workflow/enable"
           done
 
+  dependabot:
+    name: dependabot
+    if: github.repository == 'staticwire/unbound-docker'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: release
+      deployment: false
+    permissions: {}
+    steps:
+      - name: Create the token of the App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Turn on auto-merge for Dependabot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mapfile -t prs < <(gh pr list -R "$REPO" --author app/dependabot --state open \
+            --json number,autoMergeRequest --jq '.[] | select(.autoMergeRequest == null) | .number')
+          for pr in "${prs[@]}"; do
+            gh pr merge "$pr" -R "$REPO" --auto --squash
+          done
+
   report:
     name: report
-    needs: [packages, update, schedules]
+    needs: [packages, update, schedules, dependabot]
     if: failure() && github.repository == 'staticwire/unbound-docker'
     runs-on: ubuntu-24.04
     timeout-minutes: 5

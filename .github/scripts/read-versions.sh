@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks versions.env and the lists in alpine-packages and prints step outputs: version, inputs (SHA-256
-# over every build input of the image) and build-args; any unexpected value stops the run.
+# Checks versions.env and the lists in alpine-packages and prints version, inputs (SHA-256 over what
+# reaches the image, from the build stage on) and build-args; any unexpected value stops the run.
 set -euo pipefail
 
 file=${1:?usage: read-versions.sh versions.env}
@@ -61,14 +61,20 @@ if ((${#lists[@]} == 0)); then
   exit 1
 fi
 
+build=$(sed -n '/^FROM .* AS build$/,$p' "$root/Dockerfile")
+if [[ -z "$build" ]]; then
+  echo "::error::$root/Dockerfile has no build stage" >&2
+  exit 1
+fi
+
 inputs=$({
-  grep -vE '^[[:space:]]*(#|$)' "$file" "$root/Dockerfile"
+  grep -vE '^[[:space:]]*(#|$)' "$file"
+  grep -vE '^[[:space:]]*(#|$)' <<<"$build"
   for list in "${lists[@]}"; do
     basename "$list"
     cat "$list"
   done
-  cat "$root/unbound.conf" "$root/docker-entrypoint.sh" \
-    "$root/nlnetlabs-signing-key.asc" "$root/ngtcp2-signing-key.asc"
+  cat "$root/unbound.conf" "$root/docker-entrypoint.sh"
 } | sha256sum | cut -d' ' -f1)
 
 echo "version=${value[UNBOUND_VERSION]}"
