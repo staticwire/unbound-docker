@@ -84,7 +84,7 @@ jobs:
           advanced-security: false
 
   # Builds the image of versions.env on each architecture without pushing it, so pull requests
-  # test the Dockerfile, the signature check, alpine-packages.txt and the smoke tests
+  # test the Dockerfile, the signature check, the Alpine package lists and the smoke tests
   image:
     name: image (${{ matrix.arch }})
     strategy:

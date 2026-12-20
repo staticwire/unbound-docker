@@ -17,8 +17,8 @@ env:
   BRANCH: update-versions
 
 jobs:
-  # Alpine mirrors keep only the newest build of each package, so the list comes from a build
-  # without cache on each architecture, and both must agree
+  # Alpine mirrors keep only the newest build of each package, so each list comes from a build
+  # without cache on its own architecture
   packages:
     name: packages (${{ matrix.arch }})
     if: github.repository == 'staticwire/unbound-docker'
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.arch }}
-          path: ${{ runner.temp }}/out/alpine-packages.txt
+          path: ${{ runner.temp }}/out/alpine-packages/${{ matrix.arch }}.txt
           retention-days: 1
           if-no-files-found: error
 
@@ -79,15 +79,13 @@ jobs:
         run: |
           proposal=$RUNNER_TEMP/proposal
           mkdir "$proposal"
-          # Mirrors of the two architectures can differ for the hours a new build takes to reach
-          # both; the next run proposes the list once they agree
-          if ! cmp -s "$RUNNER_TEMP/packages/packages-amd64/alpine-packages.txt" "$RUNNER_TEMP/packages/packages-arm64/alpine-packages.txt"; then
-            diff -u "$RUNNER_TEMP/packages/packages-amd64/alpine-packages.txt" "$RUNNER_TEMP/packages/packages-arm64/alpine-packages.txt" || true
-            echo "::warning::amd64 and arm64 install different Alpine packages; alpine-packages.txt stays as it is"
-            cp alpine-packages.txt "$proposal/"
-          else
-            cp "$RUNNER_TEMP/packages/packages-amd64/alpine-packages.txt" "$proposal/"
-          fi
+          cp -R alpine-packages "$proposal/"
+          arches=()
+          for dir in "$RUNNER_TEMP"/packages/packages-*; do
+            arch=${dir##*/packages-}
+            cp "$dir/$arch.txt" "$proposal/alpine-packages/"
+            arches+=("$arch")
+          done
           .github/scripts/resolve-latest.sh versions.env >"$proposal/versions.env"
           # The proposal must pass the same checks as the publish run
           cp Dockerfile unbound.conf docker-entrypoint.sh nlnetlabs-signing-key.asc ngtcp2-signing-key.asc "$proposal/"
@@ -105,17 +103,22 @@ jobs:
               moved=$new
             fi
           done
-          # One line per package that moved, from the two sorted lists
-          while IFS= read -r line; do
-            details+=("$line")
-          done < <(diff alpine-packages.txt "$proposal/alpine-packages.txt" | sed -n 's/^< \(.*\)/removed \1/p; s/^> \(.*\)/added \1/p')
-          if ! cmp -s alpine-packages.txt "$proposal/alpine-packages.txt"; then
-            names+=("Alpine packages")
-          fi
+          # One line per package that moved on an architecture, from its two sorted lists
+          files=(versions.env)
+          for arch in "${arches[@]}"; do
+            list=alpine-packages/$arch.txt
+            files+=("$list")
+            while IFS= read -r line; do
+              details+=("$arch: $line")
+            done < <(diff <(cat "$list" 2>/dev/null) "$proposal/$list" | sed -n 's/^< \(.*\)/removed \1/p; s/^> \(.*\)/added \1/p')
+            if ! cmp -s "$list" "$proposal/$list" && [[ " ${names[*]} " != *" Alpine packages "* ]]; then
+              names+=("Alpine packages")
+            fi
+          done
           # One line of at most 50 characters; the versions go to the description
           case ${#names[@]} in
             0)
-              echo "versions.env and alpine-packages.txt are up to date"
+              echo "versions.env and the Alpine package lists are up to date"
               echo "changed=false" >>"$GITHUB_OUTPUT"
               exit 0
               ;;
@@ -135,6 +138,7 @@ jobs:
             echo "EOF_DETAILS"
             echo "changed=true"
             echo "message=$message"
+            echo "files=${files[*]}"
           } >>"$GITHUB_OUTPUT"
 
       # GitHub runs the CI of a pull request opened with the workflow token only after an approval,
@@ -159,8 +163,9 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
           MESSAGE: ${{ steps.resolve.outputs.message }}
+          FILES: ${{ steps.resolve.outputs.files }}
         run: |
-          files=(versions.env alpine-packages.txt)
+          read -ra files <<<"$FILES"
           proposal=$RUNNER_TEMP/proposal
           same=true
           for f in "${files[@]}"; do

@@ -4,4 +4,4 @@
 !docker-entrypoint.sh
 !nlnetlabs-signing-key.asc
 !ngtcp2-signing-key.asc
-!alpine-packages.txt
+!alpine-packages
