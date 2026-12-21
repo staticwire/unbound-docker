@@ -306,6 +306,21 @@ jobs:
             gh pr merge "$pr" -R "$REPO" --auto --squash
           done
 
+      - name: Update the Dependabot branches that are behind
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mapfile -t prs < <(gh pr list -R "$REPO" --author app/dependabot --state open \
+            --json number,baseRefName,headRefOid,mergeable \
+            --jq '.[] | select(.mergeable != "CONFLICTING") | "\(.number) \(.baseRefName) \(.headRefOid)"')
+          for entry in "${prs[@]}"; do
+            read -r number base head <<<"$entry"
+            if (($(gh api "repos/$REPO/compare/$base...$head" --jq .behind_by) > 0)); then
+              gh pr update-branch "$number" -R "$REPO"
+            fi
+          done
+
   report:
     name: report
     needs: [packages, update, schedules, dependabot]
