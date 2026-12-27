@@ -67,7 +67,7 @@ RUN set -eu; \
 
 # The primary key of the ngtcp2 signer is DSA-1024 with SHA-1 self-signatures, which sqv rejects,
 # so GnuPG checks this signature; the pinned SHA-256 holds either way.
-FROM --platform=$BUILDPLATFORM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS verify-ngtcp2
+FROM --platform=$BUILDPLATFORM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS verify-ngtcp2
 ARG NGTCP2_VERSION
 ARG NGTCP2_SHA256
 ARG NGTCP2_SIGNER
@@ -93,7 +93,7 @@ RUN set -eu; \
 # of these three only PAC works, on CPUs that have it. The features match the unbound package of
 # Alpine plus DNSCrypt, ipset, and DNS-over-QUIC through ngtcp2 on the QUIC API of OpenSSL 3.5,
 # which Alpine does not build. Every option is named, so changed defaults upstream change nothing.
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS build
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS build
 ARG TARGETARCH
 RUN apk add --no-cache build-base linux-headers pkgconf openssl-dev libevent-dev expat-dev \
     nghttp2-dev hiredis-dev protobuf-c-dev protobuf-c-compiler libsodium-dev libmnl-dev
@@ -168,7 +168,7 @@ RUN install -d /out/usr/share/doc/unbound-docker && \
 
 # Alpine keeps only the newest version of each package on its mirrors and builds each architecture
 # on its own schedule, so alpine-packages/<arch>.txt records what the mirror has for that architecture.
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS base
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS base
 RUN set -eu; \
     apk upgrade --no-cache; \
     apk add --no-cache libssl3 libevent nghttp2-libs hiredis protobuf-c libsodium libmnl \
